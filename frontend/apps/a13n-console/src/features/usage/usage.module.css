@@ -1,0 +1,482 @@
+.filters {
+  composes: toolbar from "../../shared/collection/collection.module.css";
+  justify-content: space-between;
+}
+.footnote {
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+}
+.overview {
+  container-type: inline-size;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.metrics > div {
+  padding: 18px 20px 20px;
+  border-radius: var(--a13n-radius-group);
+  background: var(--a13n-surface);
+}
+.metrics dt,
+.tokens dt {
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  font-weight: 500;
+}
+.metrics dd {
+  margin-top: 10px;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.1;
+  letter-spacing: var(--a13n-tracking-title);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tokens {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+  padding: 14px 20px;
+  border-radius: var(--a13n-radius-group);
+  box-shadow: inset 0 0 0 1px var(--a13n-border-soft);
+}
+.tokens > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.tokens > div + div {
+  padding-left: 12px;
+  border-left: 1px solid var(--a13n-border-soft);
+}
+.tokens dd {
+  font-size: var(--a13n-text-lg);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.notice {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--a13n-surface);
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-sm);
+}
+.trend,
+.breakdown {
+  margin-top: 40px;
+  min-width: 0;
+}
+.sectionHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.sectionHeading h2 {
+  font-size: var(--a13n-text-lg);
+  font-weight: 500;
+  letter-spacing: var(--a13n-tracking-heading);
+}
+.chartReadout {
+  height: 28px;
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.chartReadout strong {
+  color: var(--a13n-text);
+  font-weight: 500;
+}
+/* The axis column is shared by the plot and the date row below it. */
+.chart {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: 220px auto;
+  gap: 10px 12px;
+  margin-top: 8px;
+}
+.axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 44px;
+  margin: -7px 0;
+  align-items: flex-end;
+  color: var(--a13n-tertiary);
+  font-size: var(--a13n-text-2xs);
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.plot {
+  position: relative;
+  min-width: 0;
+}
+.grid {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.grid i {
+  border-top: 1px dashed var(--a13n-border-soft);
+}
+.grid i:last-child {
+  border-top-style: solid;
+  border-top-color: var(--a13n-border);
+}
+.bars {
+  display: flex;
+  position: absolute;
+  inset: 0 0 1px;
+  gap: 10px;
+  align-items: stretch;
+}
+.barSlot {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: flex-end;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: background-color 120ms var(--a13n-ease);
+}
+.barSlot:hover {
+  background: var(--a13n-hover);
+}
+.barSlot:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: 2px;
+}
+.bar {
+  display: flex;
+  flex-direction: column-reverse;
+  overflow: hidden;
+  width: 100%;
+  max-width: 32px;
+  min-height: 2px;
+  background: color-mix(in oklab, var(--chart-1) 80%, var(--a13n-canvas));
+  border-radius: 3px 3px 1px 1px;
+  transition: opacity 120ms var(--a13n-ease);
+}
+.bars[data-focused] .bar {
+  opacity: 0.4;
+}
+.bars[data-focused] .barSlot[aria-pressed="true"] .bar {
+  opacity: 1;
+}
+.bar[data-unknown] {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--a13n-secondary) 0 2px,
+    transparent 2px 4px
+  );
+}
+.dates {
+  grid-column: 2;
+  display: flex;
+  gap: 10px;
+  color: var(--a13n-tertiary);
+  font-size: var(--a13n-text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+.dates span {
+  display: flex;
+  flex: 1;
+  justify-content: center;
+  min-width: 0;
+  white-space: nowrap;
+}
+.model {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.identity {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.identity strong,
+.identity span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.identity strong {
+  font-weight: 500;
+}
+.identity span {
+  font-size: var(--a13n-text-xs);
+  color: var(--a13n-secondary);
+}
+/* Stacked rows lay cells out as flex items; let the identity shrink to truncate. */
+.breakdown td > div {
+  min-width: 0;
+}
+.cost {
+  position: relative;
+  white-space: nowrap;
+}
+.partial {
+  position: absolute;
+  left: 100%;
+  margin-left: 2px;
+  color: var(--a13n-secondary);
+}
+/* Narrower tables drop the derived columns first, then token detail. */
+@container (width < 1000px) {
+  .breakdown [data-column="cached"],
+  .breakdown [data-column="cacheRate"] {
+    display: none;
+  }
+}
+@container (560px <= width < 760px) {
+  .breakdown[data-group="members"] [data-column="output"],
+  .breakdown [data-column="runTime"] {
+    display: none;
+  }
+}
+/* Four figures need room; a narrower overview reads as two by two. */
+@container (width < 800px) {
+  .metrics,
+  .tokens {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .tokens {
+    row-gap: 10px;
+  }
+  .tokens > div:nth-child(odd) {
+    padding-left: 0;
+    border-left: 0;
+  }
+}
+.footnote {
+  line-height: 1.7;
+  margin-top: 8px;
+}
+@media (width < 768px) {
+  .metrics > div {
+    padding: 14px 16px 16px;
+  }
+  .metrics dd {
+    font-size: var(--a13n-text-2xl);
+  }
+  .chart {
+    grid-template-rows: 160px auto;
+  }
+  .chartReadout {
+    height: auto;
+    min-height: 40px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .sectionHeading {
+    flex-wrap: wrap;
+  }
+}
+
+.memberScope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--a13n-border-soft);
+  border-radius: var(--a13n-radius-group);
+}
+.memberScope > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.memberScope strong {
+  overflow-wrap: anywhere;
+}
+.memberScope span,
+.memberHint {
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-sm);
+}
+.memberHint {
+  margin-bottom: 16px;
+}
+
+.filterControls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.memberScope {
+  background: var(--a13n-surface);
+  flex-wrap: wrap;
+}
+.memberTrigger {
+  max-width: min(360px, 100%);
+}
+.memberTrigger > span {
+  color: var(--a13n-secondary);
+}
+.memberTrigger strong {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.memberTrigger svg {
+  flex-shrink: 0;
+}
+/* A filter list owns one compact inset, including the popover viewport. */
+.memberPicker {
+  width: min(280px, calc(100vw - 24px));
+  padding: 0;
+}
+.memberPicker [data-slot="popover-viewport"] {
+  padding: 4px;
+}
+.memberOptions {
+  max-height: 260px;
+  overflow-y: auto;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--a13n-border-soft);
+}
+.memberOption {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--a13n-radius-row);
+  background: transparent;
+  color: var(--a13n-text);
+  font-size: var(--a13n-text-sm);
+  line-height: 18px;
+  justify-content: space-between;
+  text-align: left;
+  cursor: pointer;
+}
+.memberOption:hover {
+  background: var(--a13n-hover);
+}
+.memberOption[aria-pressed="true"] {
+  background: var(--a13n-selected);
+}
+.memberOption:focus-visible {
+  outline: 1px solid var(--a13n-focus);
+  outline-offset: -1px;
+}
+.memberOption > span {
+  min-width: 0;
+  gap: 0;
+}
+.memberOption svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.pickerHint {
+  padding: 8px;
+  font-size: var(--a13n-text-xs);
+  color: var(--a13n-secondary);
+}
+.pickerPagination {
+  margin-top: 4px;
+  padding: 6px 4px 2px;
+  border-top: 1px solid var(--a13n-border-soft);
+}
+
+.chartControls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tooltipRows i {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 2px;
+}
+.segment {
+  width: 100%;
+  flex-shrink: 0;
+}
+.chartPopup {
+  width: min(360px, calc(100vw - 24px));
+}
+.chartPopup [data-slot="popover-viewport"] {
+  padding: 12px;
+}
+.tooltipHeading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--a13n-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.tooltipHeading strong {
+  font-weight: 500;
+}
+.tooltipRows {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+  margin: 12px 0 0;
+  font-size: var(--a13n-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.tooltipRows li {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto 44px;
+  align-items: center;
+  gap: 8px;
+}
+.seriesName {
+  overflow-wrap: anywhere;
+}
+.share {
+  color: var(--a13n-secondary);
+  text-align: right;
+}
+.tooltipNote {
+  margin: 12px 0 0;
+  font-size: var(--a13n-text-xs);
+  color: var(--a13n-secondary);
+}
+@media (max-width: 600px) {
+  .trend > .sectionHeading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
+.chartLoading {
+  height: 290px;
+  display: grid;
+  place-items: center;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-sm);
+}

@@ -1,0 +1,277 @@
+.wizard {
+  width: min(680px, calc(100vw - 48px));
+  max-width: 680px;
+  height: min(600px, calc(100dvh - 48px));
+  color: var(--a13n-text);
+}
+.steps {
+  display: flex;
+  gap: 24px;
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+}
+.title {
+  font-size: calc(var(--a13n-text-body) * 20 / 14);
+  font-weight: 500;
+  line-height: 1.25;
+}
+.steps li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-body);
+}
+.steps li > span {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--a13n-hover);
+}
+.steps li[aria-current] {
+  color: var(--a13n-text);
+}
+.steps li[aria-current] > span {
+  background: var(--a13n-text);
+  color: var(--a13n-canvas);
+}
+/* Step content keeps one 16px rhythm; the step heading stays below the
+   dialog title in the hierarchy. */
+.content {
+  display: grid;
+  gap: 16px;
+  padding-top: 4px;
+}
+.content h2 {
+  margin: 0;
+  font-size: calc(var(--a13n-text-body) * 16 / 14);
+  font-weight: 500;
+  line-height: 22px;
+  outline: none;
+}
+.content h3 {
+  margin: 0;
+  font-size: var(--a13n-text-body);
+  font-weight: 500;
+}
+.content p {
+  margin: 0;
+  color: var(--a13n-text-supporting);
+  font-size: var(--a13n-text-body);
+  line-height: 20px;
+}
+.fields {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.fields:disabled {
+  opacity: 0.8;
+}
+.stack {
+  display: grid;
+  gap: 16px;
+}
+.check {
+  composes: check from "../shell/workbench.module.css";
+}
+.later {
+  composes: textAction from "../shell/workbench.module.css";
+}
+.connections,
+.environments {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+.connections {
+  grid-template-columns: repeat(3, 1fr);
+}
+.environments {
+  grid-template-columns: repeat(2, 1fr);
+  margin-bottom: 0;
+}
+.connections button,
+.environments button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--a13n-border);
+  border-radius: 8px;
+  background: var(--a13n-surface);
+  color: var(--a13n-text);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease-out,
+    border-color 120ms ease-out;
+}
+.connections button:hover,
+.environments button:hover {
+  background: var(--a13n-hover);
+}
+@media (prefers-reduced-motion: reduce) {
+  .connections button,
+  .environments button {
+    transition: none;
+  }
+}
+.connections button[aria-pressed="true"],
+.environments button[aria-pressed="true"] {
+  border-color: var(--a13n-text-supporting);
+  background: var(--a13n-hover);
+}
+.connections button:focus-visible,
+.environments button:focus-visible {
+  outline: 2px solid var(--a13n-text);
+  outline-offset: 3px;
+}
+.connections strong,
+.environments strong,
+.summary strong {
+  font-weight: 500;
+  font-size: var(--a13n-text-body);
+}
+.connections span,
+.environments span {
+  font-size: var(--a13n-text-body);
+  color: var(--a13n-text-supporting);
+  line-height: 1.5;
+}
+/* Optional groups use the shared disclosure. */
+.advanced {
+  composes: details from "../shell/workbench.module.css";
+}
+.advanced pre {
+  max-height: 280px;
+  overflow: auto;
+  margin: 8px 0 0;
+}
+.advanced details {
+  padding: 8px 0;
+  font-size: var(--a13n-text-body);
+}
+.summary {
+  display: grid;
+  gap: 8px;
+  padding: 16px 0 0;
+  font-size: var(--a13n-text-body);
+}
+.summary span,
+.stepCount {
+  color: var(--a13n-secondary);
+}
+.suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.runtimeStatus {
+  display: grid;
+  gap: 8px;
+  padding: 16px 16px;
+  border-radius: 10px;
+  background: var(--a13n-surface);
+  font-size: var(--a13n-text-body);
+}
+.runtimeStatus strong {
+  font-weight: 500;
+}
+.runtimeStatus > a,
+.runtimeStatus > button {
+  justify-self: start;
+}
+.runtimeStatus a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.runtimeStatus progress {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  margin: 4px 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: var(--a13n-hover);
+  accent-color: var(--a13n-text);
+}
+.runtimeStatus progress::-webkit-progress-bar {
+  background: var(--a13n-hover);
+}
+.runtimeStatus progress::-webkit-progress-value {
+  background: var(--a13n-text);
+  border-radius: 999px;
+}
+.runtimeStatus progress::-moz-progress-bar {
+  background: var(--a13n-text);
+  border-radius: 999px;
+}
+.preparationStatus {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-body);
+}
+.footer {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+}
+.footer > div {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.stepCount {
+  font-size: var(--a13n-text-body);
+  margin-right: 8px;
+}
+@media (max-width: 600px) {
+  .wizard {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100dvh;
+    max-width: none;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+  }
+  .steps {
+    gap: 12px;
+  }
+  .steps li {
+    gap: 4px;
+  }
+  .connections {
+    gap: 8px;
+  }
+  .connections button {
+    padding: 12px 12px;
+  }
+  .connections span {
+    font-size: var(--a13n-text-body);
+  }
+  .environments {
+    grid-template-columns: 1fr;
+  }
+  .stepCount {
+    display: none;
+  }
+  .footer {
+    padding: 16px 24px max(16px, env(safe-area-inset-bottom));
+  }
+  .footer > div {
+    gap: 8px;
+    margin-left: auto;
+  }
+}

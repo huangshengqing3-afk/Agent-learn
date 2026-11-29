@@ -1,0 +1,1302 @@
+"""One fresh root Harness execution and continuation publication."""
+
+from __future__ import annotations
+
+import errno
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from functools import partial
+from typing import Any, Literal
+from uuid import uuid4
+
+from a13n_harness import (
+    AgentIdentityRef,
+    AgentInstanceContext,
+    DeferredToolRequests,
+    DeferredToolResume,
+    HarnessEvent,
+    HarnessRunResult,
+    HarnessRunResultEvent,
+    HarnessRunStream,
+    HarnessState,
+    RunBindings,
+)
+from a13n_harness import __version__ as harness_version
+from a13n_harness.capabilities import AskUserQuestionRequest, UserQuestionAnswers
+from a13n_harness.capabilities.browser import BrowserUseCapability
+from a13n_harness.capabilities.skills import BoundSkillCatalog, SkillCatalogResolvedEvent, SkillsCapability
+from a13n_harness.context import AgentContext
+from a13n_harness.environment.dynamic import DynamicEnvironmentCapability
+from a13n_harness.input import RunInputFactory, RunInputValue, RunPreparationContext
+from a13n_harness.observation import record_span_metadata
+from a13n_harness.pricing import get_current_pricing_catalog
+from a13n_harness.usage import UsageSnapshot
+from a13n_logging import get_logger
+from anyio import CancelScope, get_cancelled_exc_class, to_thread
+from opentelemetry.trace import StatusCode
+from pydantic_ai import RunContext, ToolDenied, ToolFailed
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import AgentStreamEvent, FunctionToolResultEvent
+from pydantic_ai.tools import DeferredToolApprovalResult, ToolApproved
+
+from a13n_harness_ui.bot_environments import BotEnvironmentsCapability
+from a13n_harness_ui.bot_models import BOT_THREAD_ID
+from a13n_harness_ui.browser import HostBrowsers
+from a13n_harness_ui.browser_context import BrowserContextCapability
+from a13n_harness_ui.capability_runtime import production_run_bindings
+from a13n_harness_ui.compaction import BackgroundCompaction
+from a13n_harness_ui.composition import (
+    AgentReconstructor,
+    CompositionAcceptanceService,
+    PublishedRunComposition,
+    ResolvedRunComposition,
+    RunCompositionService,
+    ThreadCompositionSelection,
+)
+from a13n_harness_ui.configuration import LoadedHarnessUiConfiguration
+from a13n_harness_ui.conversation import ConversationExcerpt, ExcerptCollector, checkpoint_excerpt
+from a13n_harness_ui.diagnostics import exception_feedback
+from a13n_harness_ui.display_history import (
+    DisplayHistory,
+    DisplayHistoryCollector,
+    DisplayPublication,
+    detach_display_history,
+    saved_display_history,
+    with_display_history,
+)
+from a13n_harness_ui.environment_bindings import EnvironmentSelectionPatch
+from a13n_harness_ui.environment_profiles import FULL_CONTROL_PROFILE_ID
+from a13n_harness_ui.environment_runtime import EnvironmentFinalization, EnvironmentRunService
+from a13n_harness_ui.errors import RunCoordinationError, ThreadError
+from a13n_harness_ui.external_context import ExternalContext
+from a13n_harness_ui.goal import GoalCapability, GoalView, saved_goal, with_goal
+from a13n_harness_ui.live import HarnessUiLiveHub, HarnessUiSummaryHub
+from a13n_harness_ui.mcp_apps.snapshots import AppSnapshots
+from a13n_harness_ui.memory import MemoryOrganizationRun
+from a13n_harness_ui.model_accounts.models import MainAccountSelection
+from a13n_harness_ui.model_accounts.provenance import MainAccountCapability
+from a13n_harness_ui.model_runtime import SubscriptionSource
+from a13n_harness_ui.observation import (
+    phase,
+    record_configuration,
+    record_output,
+    record_phase_result,
+    record_skill_event,
+)
+from a13n_harness_ui.restart import GracefulRestart, RestartPauseCapability
+from a13n_harness_ui.restart_models import RestartItem
+from a13n_harness_ui.root_checkpoint import RootCheckpointCapability
+from a13n_harness_ui.root_input import RootInputFiles, detach_input
+from a13n_harness_ui.storage import (
+    Continuation,
+    LocalStore,
+    ObjectKind,
+    ObjectRef,
+    StoredThreadInitialState,
+    Thread,
+    ThreadConfigurationMutation,
+)
+from a13n_harness_ui.storage.checkpoint_lock import checkpoint_lock
+from a13n_harness_ui.storage.continuations import publish_continuation, remove_continuation
+from a13n_harness_ui.storage.contracts import StoredDeferredInput, ThreadReadModel
+from a13n_harness_ui.storage.display import DisplayArchive, seal_display
+from a13n_harness_ui.storage.read_models import project_continuation
+from a13n_harness_ui.storage.tool_executions import completion_ids, execution_composition
+from a13n_harness_ui.subagent_operator import HarnessUiSubagentOperator
+from a13n_harness_ui.surfaces import ApprovalDecision, ExternalToolResult, RunModelOverrides, ThreadDeferredResponse
+from a13n_harness_ui.thread_files import ThreadFiles
+from a13n_harness_ui.thread_projection import build_thread_inspection
+from a13n_harness_ui.thread_service import ThreadService
+from a13n_harness_ui.thread_work import ThreadWorkService
+from a13n_harness_ui.tool_evidence import ToolEvidenceCollector
+from a13n_harness_ui.tool_executions import ToolExecutions
+from a13n_harness_ui.tool_images import ToolImageCollector
+
+
+@dataclass(frozen=True, slots=True)
+class RootContinuationSelection:
+    status: Literal["selected", "not_available", "failed"]
+    reference: ObjectRef | None = None
+    error: Exception | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RootRunOutcome:
+    result: HarnessRunResult[str | None]
+    environment: EnvironmentFinalization
+    continuation: RootContinuationSelection
+    composition: ObjectRef
+    interaction_timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True, slots=True)
+class RootRunAdmission:
+    """Detached input captured before scheduling, with no live Environment resources."""
+
+    thread: Thread
+    source: LoadedHarnessUiConfiguration
+    published: PublishedRunComposition
+    previous_state: HarnessState
+    deferred_resume: DeferredToolResume | None
+    prompt: RunInputValue | None
+    response: ThreadDeferredResponse | None
+    memory_positions: dict[str, str | None] = field(default_factory=dict)
+    organization: MemoryOrganizationRun | None = None
+    resume_usage: bool = False
+    display: DisplayArchive | None = None
+    browser_binding: str | None = None
+    browser_unavailable: str = ""
+    external_context: ExternalContext = field(default_factory=ExternalContext, repr=False)
+
+
+class RootRunExecutor:
+    """Execute one coordinator-admitted root input with fresh native collaborators."""
+
+    def __init__(
+        self,
+        *,
+        store: LocalStore,
+        threads: ThreadService,
+        configurations: CompositionAcceptanceService,
+        compositions: RunCompositionService,
+        agent_reconstructor: AgentReconstructor,
+        environment_service: EnvironmentRunService,
+        subagent_operator: HarnessUiSubagentOperator | None = None,
+        subscription_sources: Mapping[str, SubscriptionSource] | None = None,
+        live_hub: HarnessUiLiveHub | None = None,
+        summary_hub: HarnessUiSummaryHub | None = None,
+        cleanup_timeout_seconds: float = 30.0,
+        thread_files: ThreadFiles | None = None,
+        work: ThreadWorkService | None = None,
+        restart_coordinator: GracefulRestart | None = None,
+        mcp_apps: AppSnapshots | None = None,
+        browsers: HostBrowsers | None = None,
+        tool_executions: ToolExecutions | None = None,
+        compaction: BackgroundCompaction | None = None,
+    ) -> None:
+        self._browsers = browsers
+        self._compaction = compaction
+        self._tool_executions = tool_executions
+        self._store = store
+        self._mcp_apps = mcp_apps
+        self._restart = restart_coordinator
+        self._threads = threads
+        self._configurations = configurations
+        self._compositions = compositions
+        self._agents = agent_reconstructor
+        self._environments = environment_service
+        self._subagent_operator = subagent_operator
+        self._subscription_sources = dict(subscription_sources or {})
+        self._live_hub = live_hub
+        self._summary_hub = summary_hub
+        self._cleanup_timeout_seconds = cleanup_timeout_seconds
+        self._thread_files = thread_files
+        self._work = work
+        self._bot_display_publisher: Callable[[DisplayPublication | None, bool, str | None], Awaitable[None]] | None = (
+            None
+        )
+        self._root_capability_factory: Callable[[ResolvedRunComposition], AbstractCapability[AgentContext]] | None = (
+            None
+        )
+
+    def replace_subscription_sources(self, sources: Mapping[str, SubscriptionSource]) -> None:
+        """Apply account rediscovery to future Runs; existing resolvers retain their sources."""
+        self._subscription_sources = dict(sources)
+
+    def set_root_capability_factory(
+        self,
+        factory: Callable[[ResolvedRunComposition], AbstractCapability[AgentContext]],
+    ) -> None:
+        if self._root_capability_factory is not None:
+            raise RuntimeError("Root Thread Capability factory is already configured")
+        self._root_capability_factory = factory
+
+    def set_bot_display_publisher(
+        self, publisher: Callable[[DisplayPublication | None, bool, str | None], Awaitable[None]]
+    ) -> None:
+        self._bot_display_publisher = publisher
+
+    async def capture(
+        self,
+        *,
+        thread_id: str,
+        prompt: RunInputValue | None = None,
+        response: ThreadDeferredResponse | None = None,
+        restart: RestartItem | None = None,
+        mutation: ThreadConfigurationMutation | None = None,
+        model_overrides: RunModelOverrides | None = None,
+        environment: EnvironmentSelectionPatch | None = None,
+        organization: MemoryOrganizationRun | None = None,
+    ) -> RootRunAdmission:
+        """Resolve admission using detached store reads; never connect to a Device."""
+        if sum(value is not None for value in (prompt, response, restart)) != 1:
+            raise RunCoordinationError(
+                "A root operation requires one prompt, deferred response, or planned continuation.",
+                code="run_input_invalid",
+            )
+        prompt = None if prompt is None else detach_input(prompt)
+        response = None if response is None else response.model_copy(deep=True)
+        thread = await self._threads.get(thread_id)
+        if thread.parent_thread_id is not None:
+            raise ThreadError("run_thread accepts only root Threads.", code="child_thread_scoped")
+        if thread.archived:
+            raise ThreadError("An archived Thread cannot run.", code="thread_archived")
+        if thread.memory_scope is not None:
+            if organization is None or thread.memory_scope != organization.scope.key or prompt is None:
+                raise ThreadError("Memory Threads are observation-only.", code="memory_thread_read_only")
+            source = organization.source
+            published = await self._compositions.publish_memory(source, thread)
+            previous, _, _, _, _, archive = await self._load_run_state(thread)
+
+            def prepare_memory_history() -> HarnessState:
+                saved = archive.tail if archive is not None else saved_display_history(previous)
+                display = DisplayHistoryCollector(previous.message_history, saved).capture()
+                return with_display_history(HarnessState.new(thread_id=thread_id), display)
+
+            fresh = await to_thread.run_sync(prepare_memory_history)
+            return RootRunAdmission(
+                thread, source, published, fresh, None, prompt, None, organization=organization, display=archive
+            )
+        if organization is not None:
+            raise ThreadError("Organization requires a Memory Thread.", code="memory_thread_required")
+        if mutation is not None:
+            thread = await self._threads.update_configuration(thread_id=thread_id, mutation=mutation)
+        if restart is not None and (thread.continuation != restart.checkpoint or thread_id != restart.thread_id):
+            raise RunCoordinationError("The saved restart continuation changed.", code="restart_conflict")
+        if restart is not None and restart.cause == "process_loss":
+            execution = thread.last_execution
+            if execution is None or execution.status != "running" or execution.run_id != restart.run_id:
+                raise RunCoordinationError("The interrupted execution is no longer selected.", code="restart_conflict")
+        previous_state, deferred, previous_composition, accepted, positions, archive = await self._load_run_state(
+            thread
+        )
+        if restart is not None and previous_composition != restart.composition:
+            raise RunCoordinationError("The saved restart composition changed.", code="restart_conflict")
+        if prompt is not None and deferred is not None:
+            assert thread.continuation is not None
+            response = ThreadDeferredResponse(
+                expected_continuation_id=thread.continuation.logical_digest,
+                responses=(),
+            )
+        deferred_resume = _deferred_resume(thread=thread, requests=deferred, response=response)
+        if deferred_resume is None and accepted is not None:
+            deferred_resume = accepted.recover()
+        owner = (await self._store.threads.worker_owners((thread_id,))).get(thread_id)
+        selection = replace(
+            _selection(thread),
+            role="worker"
+            if owner is not None
+            else "coordinator"
+            if await self._store.threads.is_coordinator(thread_id)
+            else "ordinary",
+            coordinator_thread_id=owner,
+        )
+        previous = (
+            None
+            if previous_composition is None
+            else await self._store.objects.read_model(previous_composition, ResolvedRunComposition)
+        )
+        captured_environment = None
+        if response is not None:
+            assert previous is not None
+            captured_environment = previous
+        selection = selection.with_environment(
+            environment,
+            captured=captured_environment,
+            patched=frozenset() if mutation is None else frozenset(mutation.patch.model_fields_set),
+        )
+        if restart is None:
+            source = await self._required_configuration()
+            if model_overrides is None and previous is not None:
+                # Nobody selected a Model for this admission; keep the previous Run's selection.
+                model_overrides = previous.model_overrides
+            published = await self._compositions.publish(source, selection, model_overrides=model_overrides)
+        else:
+            captured = await self._store.objects.read_model(restart.composition, ResolvedRunComposition)
+            source = await self._configurations.load(captured.generation_digest)
+            # Restart retains the captured dependencies, but coordination belongs to the
+            # durable Thread, just as in ordinary/deferred admission.
+            captured = captured.model_copy(
+                update={"role": selection.role, "coordinator_thread_id": selection.coordinator_thread_id}
+            )
+            envelope = await self._store.objects.publish_model(object_kind=ObjectKind.run_composition, value=captured)
+            published = PublishedRunComposition(value=captured, reference=envelope.ref)
+        if restart is not None:
+            await self._environments.validate_admission(published.value)
+            previous_state = await self._store.usage.restore(thread_id=thread_id, state=previous_state)
+        else:
+            captured = await self._environments.admit(published.value)
+            envelope = await self._store.objects.publish_model(object_kind=ObjectKind.run_composition, value=captured)
+            published = PublishedRunComposition(value=captured, reference=envelope.ref)
+        browser_binding = None
+        browser_unavailable = "Host browser is unavailable."
+        if published.value.environment_profile.profile_id != FULL_CONTROL_PROFILE_ID:
+            browser_unavailable = "Host browser requires this Run to use Full Control."
+        elif self._browsers is not None:
+            browser_binding = await self._browsers.admit(thread_id)
+            if browser_binding is None:
+                browser_unavailable = self._browsers.unavailable_reason()
+        return RootRunAdmission(
+            thread,
+            source,
+            published,
+            previous_state,
+            deferred_resume,
+            prompt,
+            response,
+            positions,
+            resume_usage=restart is not None and UsageSnapshot.from_state(previous_state) is not None,
+            display=archive,
+            browser_binding=browser_binding,
+            browser_unavailable=browser_unavailable,
+            external_context=await self._store.threads.external_context(thread_id),
+        )
+
+    async def execute(
+        self,
+        admission: RootRunAdmission,
+        *,
+        on_stream: Callable[[HarnessRunStream[Any], RootInputFiles | None], Awaitable[None]] | None = None,
+        goal: GoalView | None = None,
+        on_goal: Callable[[GoalView], Awaitable[None]] | None = None,
+        on_main_account: Callable[[MainAccountSelection], Awaitable[None]] | None = None,
+        on_skill_catalog: Callable[[BoundSkillCatalog], None] | None = None,
+    ) -> RootRunOutcome:
+        async with self._compaction.use(admission.thread.thread_id) if self._compaction is not None else nullcontext():
+            return await self._execute(
+                admission,
+                on_stream=on_stream,
+                goal=goal,
+                on_goal=on_goal,
+                on_main_account=on_main_account,
+                on_skill_catalog=on_skill_catalog,
+            )
+
+    async def _execute(
+        self,
+        admission: RootRunAdmission,
+        *,
+        on_stream: Callable[[HarnessRunStream[Any], RootInputFiles | None], Awaitable[None]] | None = None,
+        goal: GoalView | None = None,
+        on_goal: Callable[[GoalView], Awaitable[None]] | None = None,
+        on_main_account: Callable[[MainAccountSelection], Awaitable[None]] | None = None,
+        on_skill_catalog: Callable[[BoundSkillCatalog], None] | None = None,
+    ) -> RootRunOutcome:
+        thread = admission.thread
+        thread_id = thread.thread_id
+        run_checkpoint: ObjectRef | None = None
+        checkpoint_error: Exception | None = None
+        source, published = admission.source, admission.published
+        previous_state, deferred_resume = admission.previous_state, admission.deferred_resume
+        prompt = admission.prompt
+        with phase("prepare") as preparation_span:
+            record_span_metadata(
+                preparation_span,
+                {"prepare.input_kind": "deferred_response" if admission.response is not None else "prompt"},
+            )
+
+            previous_state, legacy_display = await to_thread.run_sync(detach_display_history, previous_state)
+            archive = admission.display
+            if archive is None and legacy_display is not None:
+                archive = DisplayArchive(tail=legacy_display)
+            if archive is not None:
+                archive = await seal_display(self._store.objects, archive)
+
+            def prepare_history() -> tuple[HarnessState, GoalView | None, DisplayHistoryCollector]:
+                # Admission without a prompt is an explicit deferred/planned continuation;
+                # an ordinary prompt can never reactivate a checkpointed Goal.
+                selected_goal = saved_goal(previous_state) if admission.prompt is None else goal
+                state, saved = detach_display_history(previous_state)
+                display = DisplayHistoryCollector(state.message_history, archive.tail if archive is not None else saved)
+                # The collector owns inspection history during execution. Native
+                # snapshots need not repeatedly decode and serialize that history;
+                # _select_state reattaches it at every durable root boundary.
+                state = with_goal(state, selected_goal)
+                return state, selected_goal, display
+
+            # These detached snapshots can be large. Join preparation before any
+            # stream or Capability hook can access the collector, even on cancellation.
+            previous_state, goal, display = await to_thread.run_sync(prepare_history)
+            goal_capability = GoalCapability(goal, changed=on_goal)
+            base_continuation_id = thread.continuation.logical_digest if thread.continuation is not None else None
+
+            async def save_checkpoint(state: HarnessState) -> tuple[str, str]:
+                nonlocal thread, run_checkpoint, checkpoint_error
+                assert stream is not None
+                history = await to_thread.run_sync(lambda: state.message_history)
+                frozen = display.capture(history)
+                excerpt = await to_thread.run_sync(checkpoint_excerpt, thread.excerpt, history)
+                del history
+                # RootCheckpointCapability joins this operation and its marker
+                # before propagating either native or AnyIO cancellation.
+                selected = await self._select_state(
+                    thread=thread,
+                    superseded=run_checkpoint,
+                    composition=published.reference,
+                    memory_positions=reconstructed.memory_cursors.snapshot(),
+                    accepted=stream.pending_deferred_input,
+                    state=state,
+                    display=frozen,
+                    display_base=archive,
+                    excerpt=excerpt,
+                    activity_changed=excerpt != thread.excerpt,
+                )
+                if selected.status != "selected" or selected.reference is None:
+                    assert selected.error is not None
+                    checkpoint_error = selected.error
+                    raise selected.error
+                run_checkpoint = selected.reference
+                thread = thread.model_copy(update={"continuation": selected.reference, "excerpt": excerpt})
+                if (
+                    self._restart is not None
+                    and admission.organization is None
+                    and published.value.root.source_kind not in {"live", "bot"}
+                ):
+                    await self._restart.boundary(
+                        RestartItem(
+                            thread_id=thread_id,
+                            root_thread_id=thread_id,
+                            run_id=stream.run_id,
+                            cause="process_loss",
+                            composition=published.reference,
+                            checkpoint=selected.reference,
+                        )
+                    )
+                if self._summary_hub is not None:
+                    await self._summary_hub.publish(kind="thread", thread_id=thread_id)
+                return selected.reference.logical_digest, str(frozen.position)
+
+            async def retain_tool_presentation(event: AgentStreamEvent) -> None:
+                if not isinstance(event, FunctionToolResultEvent):
+                    return
+                assert stream is not None
+                observed = HarnessEvent(
+                    thread_id=thread_id,
+                    run_id=stream.run_id,
+                    sequence=0,
+                    occurred_at=datetime.now(UTC),
+                    event=event,
+                )
+                image_events = await tool_images.observe(observed)
+                app_events = (
+                    await self._mcp_apps.observe(
+                        observed, thread_id=thread_id, run_id=stream.run_id, context=stream.context
+                    )
+                    if self._mcp_apps is not None
+                    else ()
+                )
+                display.supplement((*image_events, *app_events))
+
+            is_bot = published.value.root.source_kind == "bot"
+            environment = None
+            if is_bot and admission.organization is None:
+                # Only Bot needs its runtime while constructing lazy target tools.
+                preparation_span.set_attribute("a13n.phase.step", "environment")
+                environment = await self._environments.prepare(published.value)
+            preparation_span.set_attribute("a13n.phase.step", "reconstruction")
+            pricing_catalog = await to_thread.run_sync(get_current_pricing_catalog)
+            reconstructed = self._agents.reconstruct(
+                published.value,
+                background_compaction=self._compaction,
+                pricing_catalog=pricing_catalog,
+                memory_positions=admission.memory_positions,
+                organization=admission.organization,
+                subagent_operator=self._subagent_operator,
+                root_capabilities=(
+                    MainAccountCapability(published.value.root.model.model_id, on_main_account),
+                    *(
+                        (
+                            BotEnvironmentsCapability(
+                                service=self._environments, composition=published.value, runtime=environment.runtime
+                            ),
+                        )
+                        if is_bot and environment is not None
+                        else ()
+                    ),
+                    goal_capability,
+                    RootCheckpointCapability(
+                        save_checkpoint,
+                        before_response=partial(self._restart.invalidate, thread_id)
+                        if self._restart is not None
+                        else None,
+                    ),
+                    _ToolPresentationCapability(retain_tool_presentation),
+                    *(
+                        (
+                            BrowserContextCapability(
+                                self._browsers.backend(thread_id, admission.browser_binding)
+                                if self._browsers is not None and admission.browser_binding is not None
+                                else None,
+                                unavailable=admission.browser_unavailable,
+                            ),
+                        )
+                        if admission.organization is None
+                        else ()
+                    ),
+                    *(
+                        (
+                            BrowserUseCapability(
+                                self._browsers.backend(thread_id, admission.browser_binding),
+                                on_human_control=partial(self._browsers.handback.blocked, thread_id),
+                            ),
+                        )
+                        if self._browsers is not None and admission.browser_binding is not None
+                        else ()
+                    ),
+                    *(
+                        (RestartPauseCapability(self._restart, thread_id),)
+                        if self._restart is not None and admission.organization is None
+                        else ()
+                    ),
+                    *(
+                        ()
+                        if self._root_capability_factory is None or admission.organization is not None
+                        else (self._root_capability_factory(published.value),)
+                    ),
+                ),
+                subscription_sources=self._subscription_sources,
+            )
+            record_configuration(published.value, reconstructed.definition_capability_ids)
+            if on_skill_catalog is not None and SkillsCapability.id not in reconstructed.definition_capability_ids:
+                on_skill_catalog(BoundSkillCatalog(items=()))
+            input_files = (
+                RootInputFiles(
+                    self._thread_files,
+                    thread_id,
+                    source.document.input,
+                    view_enabled=(published.value.root.tools is None or "view" in published.value.root.tools)
+                    and any(
+                        isinstance(capability, DynamicEnvironmentCapability) and capability.configuration.files_enabled
+                        for capability in reconstructed.executable.definition.capabilities
+                    ),
+                )
+                if self._thread_files is not None and admission.organization is None
+                else None
+            )
+            input_factory: RunInputFactory | None = None
+            if prompt is not None and input_files is not None:
+                submitted = prompt
+
+                async def prepare_input(context: RunPreparationContext) -> RunInputValue:
+                    assert input_files is not None
+                    return await input_files.prepare(submitted, context.environment)
+
+                input_factory = prepare_input
+                prompt = None
+            if not is_bot:
+                preparation_span.set_attribute("a13n.phase.step", "environment")
+                live_without_files = published.value.root.source_kind == "live" and not any(
+                    item.capability == "dynamic_environment" and item.configuration.get("files_enabled")
+                    for item in published.value.root.capabilities
+                )
+                environment = (
+                    None
+                    if admission.organization is not None or live_without_files
+                    else await self._environments.prepare(published.value)
+                )
+            instance = AgentInstanceContext(
+                identity=AgentIdentityRef(issuer="a13n-harness-ui", subject=thread.thread_id),
+                agent_instance_id=f"agent-{uuid4().hex[:20]}",
+                actor="a13n-harness-ui.root",
+                host_refs={"thread_id": thread.thread_id},
+            )
+            usage_reporter = self._store.usage.reporter(thread_id, reconstructed.model_resolver.configured_models)
+            model_call_check = (
+                await reconstructed.compaction.prepare(
+                    instance=instance,
+                    reporter=usage_reporter,
+                    state=previous_state,
+                    limits=reconstructed.executable.definition_usage_limits(),
+                    resume_usage=admission.resume_usage,
+                )
+                if reconstructed.compaction is not None
+                else None
+            )
+            compaction_result = await self._compaction.restore(previous_state) if self._compaction is not None else None
+
+            def observe_production(item: HarnessEvent) -> None:
+                # The root's exact stream exists before Capability freezing starts.
+                # Inline children share producer capture but never the root catalog.
+                if (
+                    stream is not None
+                    and item.run_id == stream.run_id
+                    and item.thread_id == stream.thread_id
+                    and isinstance(item.event, SkillCatalogResolvedEvent)
+                    and on_skill_catalog is not None
+                ):
+                    on_skill_catalog(item.event.catalog)
+                display.observe(item)
+
+            bindings = RunBindings(
+                metadata=admission.external_context.model_copy(deep=True).metadata,
+                request_context=admission.external_context.request_context(),
+                tool_execution=self._tool_executions.runtime if self._tool_executions is not None else None,
+                codeact_state=self._tool_executions.state(thread_id) if self._tool_executions is not None else None,
+                instance=instance,
+                configuration=reconstructed.run_configuration,
+                environment=None if environment is None else environment.runtime,
+                instruction_reference_root=None if environment is None else environment.instruction_reference_root,
+                tool_result_directory=None if environment is None else environment.tool_result_directory,
+                retained_history_directory=None if environment is None else environment.retained_history_directory,
+                model_resolver=reconstructed.model_resolver,
+                usage_reporter=usage_reporter,
+                model_call_check=model_call_check,
+                producer_observer=observe_production,
+                file_media_understanding=reconstructed.file_media_understanding(previous_state.thread_id),
+                working_state_observer=(
+                    partial(self._work.observe, thread_id, base_continuation_id=base_continuation_id)
+                    if self._work is not None
+                    else None
+                ),
+            )
+            bindings = production_run_bindings(
+                bindings,
+                reconstructed.definition_capability_ids,
+                web=reconstructed.fresh_web_binding(),
+                data_root=self._store.settings.data_root,
+                thread_id=thread_id,
+                object_store_policy=self._store.settings.object_store,
+            )
+            record_phase_result(
+                preparation_span,
+                status="completed",
+                continuation_loaded=previous_state is not None,
+                deferred_resume=deferred_resume is not None,
+                capability_count=len(reconstructed.definition_capability_ids),
+                environment_prepared=True,
+            )
+        result: HarnessRunResult[str | None] | None = None
+        stream: HarnessRunStream[str | None] | None = None
+        stream_entry_attempted = False
+        run_error: BaseException | None = None
+        excerpts: ExcerptCollector | None = None
+        try:
+            stream = reconstructed.executable.stream(
+                prompt,
+                input_factory=input_factory,
+                bindings=bindings,
+                previous_state=previous_state,
+                compaction_result=compaction_result,
+                resume_usage=admission.resume_usage,
+                deferred_resume=deferred_resume,
+            )
+            excerpts = ExcerptCollector(thread.excerpt, run_id=stream.run_id)
+            tool_evidence = ToolEvidenceCollector(run_id=stream.run_id)
+            tool_images = ToolImageCollector(run_id=stream.run_id, thread_id=thread.thread_id, files=self._thread_files)
+            async with self._bind_subagent_parent(
+                thread_id=thread.thread_id,
+                run_id=stream.run_id,
+                instance=instance,
+                composition=published.value,
+                composition_ref=published.reference,
+                external_context=admission.external_context,
+            ):
+                stream_entry_attempted = True
+                async with stream:
+                    if on_stream is not None:
+                        await on_stream(stream, input_files)
+                    async for item in stream:
+                        record_skill_event(item)
+                        excerpts.observe(item)
+                        tool_evidence.observe(item)
+                        await self._store.usage.observe(thread_id=thread.thread_id, item=item)
+                        if isinstance(item, HarnessRunResultEvent):
+                            display.observe(item)
+                            result = item.result
+                        publication = display.drain()
+                        if publication is not None:
+                            try:
+                                if thread_id == BOT_THREAD_ID and self._bot_display_publisher is not None:
+                                    await self._bot_display_publisher(publication, False, None)
+                                await self._publish_live(
+                                    thread_id=thread.thread_id,
+                                    run_id=stream.run_id,
+                                    display=publication,
+                                    base_continuation_id=base_continuation_id,
+                                )
+                            except Exception:
+                                display.publication_failed()
+        except BaseException as exc:
+            run_error = exc
+            if result is None and stream is not None:
+                # A suspended candidate includes deferred requests as well as state.
+                # Preserve the whole envelope even when cleanup/cancellation prevents delivery.
+                result = stream.outcome
+        finally:
+            if self._mcp_apps is not None and stream is not None:
+                self._mcp_apps.finish_run(stream.context)
+
+        if result is not None:
+            record_output(result.output, status=result.status)
+        finalization: EnvironmentFinalization | None = None
+        finalization_error: Exception | None = None
+        continuation = RootContinuationSelection(status="not_available")
+        with phase("finalize") as finalization_span:
+            with CancelScope(shield=True):
+                if thread_id == BOT_THREAD_ID and self._bot_display_publisher is not None:
+                    # Retry this producer's live suffix before receipt settlement.
+                    # Cancellation also publishes already visible partial text; a
+                    # successful Run never needs to reopen its saved checkpoint.
+                    display.publication_failed()
+                    try:
+                        await self._bot_display_publisher(
+                            display.drain(),
+                            run_error is not None,
+                            result.output
+                            if result is not None and isinstance(result.output, str) and run_error is None
+                            else None,
+                        )
+                    except Exception as exc:
+                        get_logger(__name__).exception("Bot terminal text publication failed: thread_id=%s", thread_id)
+                        # Save native history below, but do not acknowledge an input
+                        # whose final communication could not be published.
+                        if run_error is None:
+                            run_error = exc
+                finalization_span.set_attribute("a13n.phase.step", "environment")
+                try:
+                    finalization = (
+                        EnvironmentFinalization(cleanup_errors=(), state_publications=())
+                        if environment is None
+                        else environment.finalization
+                    )
+                except Exception as exc:
+                    finalization_error = exc
+                if (
+                    result is not None
+                    and result.failure is not None
+                    and stream is not None
+                    and stream.diagnostic_error is not None
+                ):
+                    failure = result.failure
+                    # Before-model hooks execute inside the model request boundary.
+                    # Preserve the Host checkpoint failure instead of blaming the model.
+                    if stream.diagnostic_error is checkpoint_error:
+                        if isinstance(checkpoint_error, OSError) and checkpoint_error.errno == errno.ENOSPC:
+                            message = (
+                                "No space left on device (ENOSPC, errno 28) while saving the conversation checkpoint. "
+                                "Free disk space or expand the Harness UI data volume before continuing."
+                            )
+                        elif isinstance(checkpoint_error, PermissionError):
+                            message = (
+                                "Permission denied while saving the conversation checkpoint. "
+                                "Check filesystem permissions on the Harness UI data directory; "
+                                "the diagnostic report identifies the affected path."
+                            )
+                        else:
+                            message = (
+                                "The conversation checkpoint could not be saved. "
+                                "Review the diagnostic report before continuing."
+                            )
+                        failure = failure.model_copy(update={"code": "checkpoint_save_failed", "message": message})
+                    feedback = await to_thread.run_sync(
+                        partial(
+                            exception_feedback,
+                            stream.diagnostic_error,
+                            thread_id=thread.thread_id,
+                            run_id=stream.run_id,
+                            phase="root_execution",
+                        )
+                    )
+                    result = result.replace(
+                        failure=failure.model_copy(update={"message": f"{failure.message}\n{feedback}"})
+                    )
+                finalization_span.set_attribute("a13n.phase.step", "continuation")
+                paused_state = self._restart.saved_state(thread_id) if self._restart is not None else None
+                interrupted = (
+                    self._restart.interrupted_boundary(thread_id)
+                    if self._restart is not None
+                    and paused_state is None
+                    and isinstance(run_error, get_cancelled_exc_class())
+                    else None
+                )
+                if paused_state is not None:
+                    continuation = await self._select_state(
+                        thread=thread,
+                        superseded=run_checkpoint,
+                        composition=published.reference,
+                        memory_positions=reconstructed.memory_cursors.snapshot(),
+                        accepted=deferred_resume if stream is None else stream.pending_deferred_input,
+                        state=paused_state,
+                        display=display.capture(paused_state.message_history) if display is not None else None,
+                        display_base=archive,
+                        excerpt=checkpoint_excerpt(thread.excerpt, paused_state.message_history),
+                        activity_changed=True,
+                    )
+                elif interrupted is not None:
+                    # The old model request joined without a response. Reuse its
+                    # exact selected checkpoint, including saved display and
+                    # metadata, rather than persisting partial streamed output.
+                    await self._store.read_continuation(thread_id, interrupted.checkpoint, include_display=True)
+                    continuation = RootContinuationSelection(status="selected", reference=interrupted.checkpoint)
+                if paused_state is not None or interrupted is not None:
+                    if (
+                        continuation.reference is not None
+                        and continuation.status == "selected"
+                        and finalization is not None
+                        and not finalization.cleanup_errors
+                        and all(publication.status != "failed" for publication in finalization.state_publications)
+                        and finalization_error is None
+                        and stream is not None
+                    ):
+                        assert self._restart is not None
+                        self._restart.saved(
+                            RestartItem(
+                                thread_id=thread_id,
+                                root_thread_id=thread_id,
+                                run_id=stream.run_id,
+                                composition=published.reference,
+                                checkpoint=continuation.reference,
+                            )
+                        )
+                elif result is not None:
+                    if result.state is not None:
+                        goal_status = (
+                            "cancelled"
+                            if isinstance(run_error, get_cancelled_exc_class())
+                            else "failed"
+                            if run_error is not None
+                            else result.status
+                        )
+                        result = result.replace(
+                            state=await goal_capability.finish(
+                                result.state,
+                                status=goal_status,
+                                usage=result.usage,
+                            )
+                        )
+                    run_completed = stream is not None and result.status == "completed" and run_error is None
+                    completed_run_id = stream.run_id if stream is not None and run_completed else None
+                    if thread.thread_id == BOT_THREAD_ID and completed_run_id is not None:
+                        if not await self._store.bot.has_visible_result(
+                            direct_reply=isinstance(result.output, str) and bool(result.output.strip())
+                        ):
+                            completed_run_id = None
+                    continuation = await self._select_state(
+                        thread=thread,
+                        superseded=run_checkpoint,
+                        composition=published.reference,
+                        memory_positions=reconstructed.memory_cursors.snapshot(),
+                        accepted=deferred_resume if stream is None else stream.pending_deferred_input,
+                        state=result.state,
+                        display_base=archive,
+                        display=(
+                            display.capture(result.state.message_history, completed=run_completed)
+                            if display is not None and result.state is not None
+                            else None
+                        ),
+                        deferred=result.deferred,
+                        completed_run_id=completed_run_id,
+                        excerpt=thread.excerpt if excerpts is None else excerpts.finish(result),
+                        activity_changed=excerpts is not None and excerpts.changed,
+                    )
+                elif stream is not None and stream_entry_attempted:
+                    try:
+                        state = await stream.export_state()
+                    except Exception as exc:
+                        continuation = RootContinuationSelection(status="failed", error=exc)
+                    else:
+                        state = await goal_capability.finish(
+                            state,
+                            status="cancelled" if isinstance(run_error, get_cancelled_exc_class()) else "failed",
+                        )
+                        continuation = await self._select_state(
+                            thread=thread,
+                            superseded=run_checkpoint,
+                            composition=published.reference,
+                            memory_positions=reconstructed.memory_cursors.snapshot(),
+                            accepted=deferred_resume if stream is None else stream.pending_deferred_input,
+                            state=state,
+                            display=display.capture(state.message_history) if display is not None else None,
+                            display_base=archive,
+                            excerpt=thread.excerpt if excerpts is None else excerpts.finish(None),
+                            activity_changed=excerpts is not None and excerpts.changed,
+                        )
+                else:
+                    continuation = RootContinuationSelection(status="not_available")
+                if continuation.error is not None:
+                    get_logger(__name__).error(
+                        "Root continuation save failed: thread_id=%s exception_type=%s",
+                        thread.thread_id,
+                        type(continuation.error).__name__,
+                    )
+                    if run_error is not None:
+                        run_error.add_note(
+                            "The latest continuation could not be saved; the previous selection is unchanged."
+                        )
+            finalization_span.set_attribute("a13n.ui.continuation.status", continuation.status)
+            phase_failed = (
+                finalization_error is not None
+                or continuation.error is not None
+                or bool(finalization is not None and finalization.cleanup_errors)
+            )
+            record_phase_result(
+                finalization_span,
+                status="failed" if phase_failed else "completed",
+                continuation_status=continuation.status,
+                environment_finalized=finalization is not None,
+                cleanup_error_count=len(finalization.cleanup_errors) if finalization is not None else 0,
+                result_status=result.status if result is not None else "unavailable",
+            )
+            if (
+                finalization_error is not None
+                or continuation.error is not None
+                or (finalization is not None and finalization.cleanup_errors)
+            ):
+                finalization_span.set_attribute("a13n.phase.status", "failed")
+                finalization_span.set_status(StatusCode.ERROR)
+        if stream is not None and self._work is not None:
+            with CancelScope(shield=True):
+                await self._work.finish(thread_id, stream.run_id)
+        if stream is not None and self._live_hub is not None:
+            with CancelScope(shield=True):
+                await self._live_hub.finish_root(
+                    thread_id=thread.thread_id,
+                    run_id=stream.run_id,
+                    saved_continuation_id=(
+                        continuation.reference.logical_digest
+                        if continuation.status == "selected" and continuation.reference is not None
+                        else None
+                    ),
+                )
+        if run_error is not None:
+            if finalization_error is not None:
+                run_error.add_note(f"Environment finalization also failed: {finalization_error!r}")
+            if continuation.status == "failed" and not isinstance(run_error, get_cancelled_exc_class()):
+                # Keep unknown settlement distinguishable from an ordinary startup
+                # failure even when there is no terminal Harness result to project.
+                feedback = await to_thread.run_sync(
+                    partial(
+                        exception_feedback,
+                        run_error,
+                        thread_id=thread_id,
+                        run_id=None if stream is None else stream.run_id,
+                        phase="root_finalization",
+                    )
+                )
+                raise RunCoordinationError(
+                    f"Could not save the execution continuation. Inspect the saved conversation before retrying.\n{feedback}",
+                    code="continuation_selection_failed",
+                ) from run_error
+            raise run_error
+        if result is None:
+            raise RuntimeError("Harness execution did not produce a terminal result")
+        if finalization is None:
+            assert finalization_error is not None
+            finalization = EnvironmentFinalization(
+                cleanup_errors=(finalization_error,),
+                state_publications=(),
+            )
+        return RootRunOutcome(
+            result=result,
+            environment=finalization,
+            continuation=continuation,
+            composition=published.reference,
+            interaction_timeout_seconds=source.document.tools.interaction_timeout_seconds,
+        )
+
+    @asynccontextmanager
+    async def _bind_subagent_parent(
+        self,
+        *,
+        thread_id: str,
+        run_id: str,
+        instance: AgentInstanceContext,
+        composition: ResolvedRunComposition,
+        composition_ref: ObjectRef,
+        external_context: ExternalContext,
+    ) -> AsyncGenerator[None]:
+        with execution_composition(composition_ref):
+            operator = self._subagent_operator
+            if operator is not None:
+                async with operator.bind_parent_run(
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    instance=instance,
+                    composition=composition,
+                    external_context=external_context,
+                ):
+                    yield
+                return
+            yield
+
+    async def _required_configuration(self) -> LoadedHarnessUiConfiguration:
+        source = await self._configurations.current()
+        if source is None:
+            raise ThreadError(
+                "No accepted Harness UI configuration is selected.",
+                code="configuration_not_accepted",
+            )
+        return source
+
+    async def _load_run_state(
+        self, thread: Thread
+    ) -> tuple[
+        HarnessState,
+        DeferredToolRequests | None,
+        ObjectRef | None,
+        StoredDeferredInput | None,
+        dict[str, str | None],
+        DisplayArchive | None,
+    ]:
+        accepted = None
+        archive = None
+        positions: dict[str, str | None] = {}
+        if thread.continuation is None:
+            stored = await self._store.objects.read_model(thread.initial_state, StoredThreadInitialState)
+            state = stored.harness_state
+            deferred = None
+            composition = None
+        else:
+            stored_continuation = await self._store.read_continuation(
+                thread.thread_id, thread.continuation, include_display=True
+            )
+            state = stored_continuation.harness_state
+            archive = stored_continuation.display
+            deferred = stored_continuation.deferred_requests
+            composition = stored_continuation.run_composition
+            accepted = stored_continuation.accepted_input
+            positions = stored_continuation.memory_cursors
+        if state.thread_id != thread.thread_id:
+            raise ThreadError(
+                "The selected Thread state belongs to another Thread.",
+                code="thread_continuation_incompatible",
+            )
+        return state, deferred, composition, accepted, positions, archive
+
+    async def _select_state(
+        self,
+        *,
+        thread: Thread,
+        composition: ObjectRef,
+        state: HarnessState | None,
+        display: DisplayHistory | None = None,
+        display_base: DisplayArchive | None = None,
+        deferred: DeferredToolRequests | None = None,
+        accepted: DeferredToolResume | None = None,
+        excerpt: ConversationExcerpt,
+        activity_changed: bool,
+        completed_run_id: str | None = None,
+        superseded: ObjectRef | None = None,
+        memory_positions: Mapping[str, str | None] | None = None,
+    ) -> RootContinuationSelection:
+        """Select native state with a display already frozen on the producer's event loop."""
+        if state is None:
+            return RootContinuationSelection(status="not_available")
+        published_ref: ObjectRef | None = None
+
+        def prepare_continuation() -> tuple[Continuation, ThreadReadModel]:
+            continuation = Continuation(
+                harness_release=harness_version,
+                run_composition=composition,
+                memory_cursors=dict(memory_positions or {}),
+                harness_state=state,
+                display=(
+                    display_base.model_copy(update={"tail": display})
+                    if display_base is not None
+                    else DisplayArchive(tail=display)
+                )
+                if display is not None
+                else display_base,
+                excerpt=excerpt,
+                deferred_requests=deferred,
+                accepted_input=StoredDeferredInput.capture(accepted, state),
+                created_at=datetime.now(UTC),
+            )
+            return continuation, project_continuation(continuation)
+
+        try:
+            # The request checkpoint joins this work before model execution or
+            # cancellation; terminal saving starts only after stream teardown.
+            # Join serialization before propagating cancellation.
+            continuation, read_model = await to_thread.run_sync(prepare_continuation)
+            # New checkpoint payloads are immutable and privately owned until CAS.
+            # Serialization, verification and compression do not need the head gate.
+            published_ref = await publish_continuation(self._store.objects, continuation)
+            async with checkpoint_lock(self._store.layout.root, thread.thread_id):
+                settlement = await self._store.compactions.settlement(state)
+                selected = await self._store.threads.select_continuation(
+                    thread_id=thread.thread_id,
+                    expected=thread.continuation,
+                    replacement=published_ref,
+                    read_model=read_model,
+                    completed_run_id=completed_run_id,
+                    excerpt=excerpt,
+                    activity_changed=activity_changed,
+                    compaction_settlement=settlement,
+                    tool_completions=completion_ids(state.message_history),
+                )
+                # Only this Run's previous successful checkpoint is replaceable.
+                # Previous Runs, completions, and finalized restart handoffs stay immutable.
+                if superseded is not None and superseded == thread.continuation and superseded != published_ref:
+                    try:
+                        await remove_continuation(self._store.objects, superseded)
+                    except Exception as exc:
+                        get_logger(__name__).warning(
+                            "Could not remove superseded Run checkpoint",
+                            extra={"thread_id": thread.thread_id, "error_type": type(exc).__name__},
+                        )
+        except Exception as exc:
+            return RootContinuationSelection(status="failed", reference=published_ref, error=exc)
+        await self._store.publish_work(thread.thread_id, published_ref, state)
+        # A disposable inspection index cannot change a successfully selected
+        # execution checkpoint. A later checkpoint or history read can catch up.
+        try:
+            inspection = await to_thread.run_sync(build_thread_inspection, selected, continuation)
+            indexed = await self._store.inspections.publish(
+                thread.thread_id,
+                published_ref.logical_digest,
+                inspection,
+                expected_source=thread.continuation.logical_digest
+                if thread.continuation is not None
+                else f"initial:{thread.initial_state.logical_digest}",
+            )
+            if not indexed:
+                get_logger(__name__).info("Transcript index update skipped", extra={"thread_id": thread.thread_id})
+        except Exception as exc:
+            get_logger("a13n_harness_ui.storage").warning(
+                "Could not publish Thread inspection index",
+                extra={"thread_id": thread.thread_id, "error_type": type(exc).__name__},
+            )
+        return RootContinuationSelection(status="selected", reference=published_ref)
+
+    async def _publish_live(
+        self,
+        *,
+        thread_id: str,
+        run_id: str,
+        display: DisplayPublication,
+        base_continuation_id: str | None,
+    ) -> None:
+        if self._live_hub is None:
+            return
+        await self._live_hub.publish(
+            run_kind="root",
+            root_thread_id=thread_id,
+            parent_thread_id=None,
+            thread_id=thread_id,
+            run_id=run_id,
+            events=(),
+            display=display,
+            base_continuation_id=base_continuation_id,
+        )
+
+
+class _ToolPresentationCapability(AbstractCapability[AgentContext]):
+    """Join Host asset retention before the next native execution checkpoint."""
+
+    def __init__(self, retain: Callable[[AgentStreamEvent], Awaitable[None]]) -> None:
+        self._retain = retain
+
+    async def on_event(self, ctx: RunContext[AgentContext], *, event: AgentStreamEvent) -> None:
+        await self._retain(event)
+
+
+def _deferred_resume(
+    *,
+    thread: Thread,
+    requests: DeferredToolRequests | None,
+    response: ThreadDeferredResponse | None,
+) -> DeferredToolResume | None:
+    if response is None:
+        return None
+    if thread.continuation is None or requests is None:
+        raise RunCoordinationError(
+            "The selected Thread continuation has no deferred tool requests.",
+            code="thread_deferred_not_pending",
+        )
+    if thread.continuation.logical_digest != response.expected_continuation_id:
+        raise RunCoordinationError(
+            "The selected Thread continuation changed before deferred response admission.",
+            code="thread_continuation_conflict",
+        )
+    approval_ids = {request.tool_call_id for request in (entry.target_call for entry in requests.approvals)}
+    external_ids = {request.tool_call_id for request in (entry.target_call for entry in requests.calls)}
+    expected_ids = approval_ids | external_ids
+    supplied_ids = {item.request_id for item in response.responses}
+    if not supplied_ids <= expected_ids:
+        raise RunCoordinationError(
+            "The deferred response contains an unknown request.",
+            code="thread_deferred_response_incomplete",
+        )
+
+    no_response = "The user continued without responding. No approval or result was supplied."
+    approvals: dict[str, bool | DeferredToolApprovalResult] = {
+        request_id: ToolDenied(no_response) for request_id in approval_ids
+    }
+    calls: dict[str, object] = {request_id: ToolFailed(no_response) for request_id in external_ids}
+    for item in response.responses:
+        if isinstance(item, ApprovalDecision):
+            if item.request_id not in approval_ids:
+                raise RunCoordinationError(
+                    "A deferred response kind does not match its selected request.",
+                    code="thread_deferred_response_kind_mismatch",
+                )
+            approvals[item.request_id] = (
+                ToolApproved(override_args=item.override_arguments)
+                if item.approved
+                else ToolDenied(item.denial_message or "The tool call was denied.")
+            )
+        elif isinstance(item, ExternalToolResult):
+            if item.request_id not in external_ids:
+                raise RunCoordinationError(
+                    "A deferred response kind does not match its selected request.",
+                    code="thread_deferred_response_kind_mismatch",
+                )
+            if item.denied:
+                calls[item.request_id] = ToolFailed(item.denial_message or "The external tool call was denied.")
+                continue
+            pending = next(
+                request
+                for request in (entry.target_call for entry in requests.calls)
+                if request.tool_call_id == item.request_id
+            )
+            metadata = requests.metadata.get(item.request_id)
+            if isinstance(metadata, dict) and metadata.get("kind") == "ask_user_question":
+                try:
+                    calls[item.request_id] = _validate_question_result(pending.args, item.result)
+                except (TypeError, ValueError) as exc:
+                    raise RunCoordinationError(
+                        "A structured question response is invalid.",
+                        code="thread_deferred_response_invalid",
+                    ) from exc
+            else:
+                calls[item.request_id] = item.result
+        else:
+            raise TypeError("Unsupported deferred response item")
+    try:
+        results = requests.build_results(calls=calls, approvals=approvals)
+        return DeferredToolResume(requests=requests, results=results)
+    except (TypeError, ValueError) as exc:
+        raise RunCoordinationError(
+            "The deferred response cannot be represented by the selected requests.",
+            code="thread_deferred_response_invalid",
+        ) from exc
+
+
+def _validate_question_result(arguments: object, value: object) -> dict[str, object]:
+    request = AskUserQuestionRequest.model_validate(arguments)
+    answers = UserQuestionAnswers.model_validate(value)
+    expected = {question.question: question for question in request.questions}
+    if not set(answers.answers) <= set(expected):
+        raise ValueError("answer contains an unknown question")
+    if set(expected) - set(answers.answers) and answers.response is None:
+        raise ValueError("answer must cover every question or include a general response")
+    for text, answer in answers.answers.items():
+        question = expected[text]
+        values = (answer,) if isinstance(answer, str) else answer
+        labels = {option.label for option in question.options}
+        selected = tuple(item for item in values if item in labels)
+        if selected and len(selected) != len(values):
+            raise ValueError("answer cannot mix option labels and free text")
+        if selected and not question.multi_select and len(selected) != 1:
+            raise ValueError("single-select question requires exactly one option")
+    return answers.model_dump(mode="json", exclude_none=True)
+
+
+def _selection(thread: Thread) -> ThreadCompositionSelection:
+    return ThreadCompositionSelection.from_thread(thread)
+
+
+__all__ = ["RootContinuationSelection", "RootRunExecutor", "RootRunOutcome"]

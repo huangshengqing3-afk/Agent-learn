@@ -1,0 +1,2686 @@
+// @vitest-environment jsdom
+import { i18n } from "../i18n";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { parse } from "yaml";
+import { TransportContext } from "../transport/context";
+import { createTransport } from "../transport/client";
+import { ConversationNavigation } from "./navigation";
+import { ChatSearchProvider } from "./chat-search";
+import { useLiveWorkbench } from "../shell/presence";
+import { watchSummary } from "../transport/events";
+import { ResultTracker, ResultsContext } from "./results";
+import type { Schema } from "../transport/client";
+import { UnsentProvider, useTrackUnsent } from "./unsent";
+import { ThreadDraft } from "./draft";
+
+vi.mock("../transport/events", () => ({ watchSummary: vi.fn(() => () => {}) }));
+
+const projects = [
+  { project_id: "project-one", name: "One", roots: ["/one"], position: 0 },
+  { project_id: "project-two", name: "Two", roots: ["/two"], position: 1 },
+];
+function thread(id: string, project: string | null = "project-one") {
+  return {
+    thread_id: id,
+    title: id,
+    configuration: {
+      project_id: project,
+      version: 1,
+      agent_source: { kind: "agent", id: "assistant" },
+    },
+    root_activity: { state: "inactive" },
+    archived: false,
+    starred: false,
+    unread: false,
+    read_state_version: 0,
+    metadata_version: 1,
+    touched_at: undefined as string | undefined,
+    role: "ordinary" as Schema<"ThreadSummary">["role"],
+    coordinator_thread_id: null as string | null,
+    auto_followup: null as boolean | null,
+  };
+}
+function page(
+  ids: string[],
+  next: string | null = null,
+  project: string | null = "project-one",
+) {
+  return {
+    starred_rows: starredThreads
+      .filter(
+        (item) =>
+          item.configuration.project_id === project &&
+          item.starred &&
+          !item.archived,
+      )
+      .map((item) => ({ thread: item, project_name: project ?? "No project" })),
+    active_rows: activeThreads
+      .filter((item) => item.configuration.project_id === project)
+      .map((item) => ({ thread: item, project_name: project ?? "No project" })),
+    rows: ids.map((id) => ({
+      thread: thread(id, project),
+      project_name: project ?? "No project",
+    })),
+    next_cursor: next,
+    total: 7,
+  };
+}
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+let unsentDrafts: Schema<"DraftSummary">[];
+let unsentThreads: ReturnType<typeof thread>[];
+let failDrafts: boolean;
+let activity: URL[];
+let activeThreads: ReturnType<typeof thread>[];
+let starredThreads: ReturnType<typeof thread>[];
+let writes: Request[];
+let sidekickEnabled: boolean;
+let coordinators: ReturnType<typeof thread>[];
+let workerThreads: ReturnType<typeof thread>[];
+let failMore: boolean;
+let failSave: boolean;
+let cwd: string;
+let pauseMore: Promise<void> | null;
+let pauseActivity: Promise<void> | null;
+let pageAborted: boolean;
+let recentTitle: string;
+let recentThreads: ReturnType<typeof thread>[];
+let queryClient: QueryClient;
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  localStorage.clear();
+  unsentDrafts = [];
+  unsentThreads = [];
+  failDrafts = false;
+  activity = [];
+  activeThreads = [];
+  starredThreads = [];
+  writes = [];
+  sidekickEnabled = false;
+  coordinators = [];
+  workerThreads = [];
+  failMore = false;
+  failSave = false;
+  cwd = "/outside";
+  pauseMore = null;
+  pauseActivity = null;
+  pageAborted = false;
+  recentTitle = "Recent 1";
+  recentThreads = [
+    {
+      ...thread("Newest chat", "project-two"),
+      touched_at: "2026-10-30T02:00:00Z",
+    },
+    { ...thread("Older chat"), touched_at: "2026-10-30T01:00:00Z" },
+  ];
+
+  vi.mocked(watchSummary).mockClear();
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (request: Request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/api/drafts")
+        return failDrafts
+          ? json({ error: { message: "Draft discovery unavailable" } }, 503)
+          : json(unsentDrafts);
+      if (
+        url.pathname === "/api/threads/activity/lookup" &&
+        unsentThreads.length
+      ) {
+        const body = await request.json();
+        return json(
+          unsentThreads
+            .filter((item) => body.thread_ids.includes(item.thread_id))
+            .map((item) => ({ thread: item, project_name: "One" })),
+        );
+      }
+      if (request.method === "GET") {
+        const unsent = unsentThreads.find(
+          (item) => url.pathname === `/api/threads/${item.thread_id}`,
+        );
+        if (unsent) return json({ thread: unsent });
+      }
+      if (url.pathname === "/api/threads/read") {
+        const body = await request.json();
+        return json({
+          threads: body.threads.map((receipt: Schema<"ThreadReadReceipt">) => ({
+            ...thread(receipt.thread_id),
+            ...[...activeThreads, ...workerThreads].find(
+              (row) => row.thread_id === receipt.thread_id,
+            ),
+            unread: false,
+            read_state_version: receipt.read_state_version + 1,
+          })),
+          total: body.threads.length,
+        });
+      }
+      if (url.pathname === "/api/threads/lookup") {
+        const body = await request.json();
+        return json({
+          threads: coordinators.filter((item) =>
+            body.thread_ids.includes(item.thread_id),
+          ),
+        });
+      }
+      if (request.method !== "GET") {
+        writes.push(request.clone());
+        if (url.pathname.endsWith("/metadata")) {
+          const id = decodeURIComponent(url.pathname.split("/")[3]);
+          const item = starredThreads.find((item) => item.thread_id === id);
+          if (item) {
+            Object.assign(item, (await request.json()).patch);
+            item.metadata_version++;
+            return json(item);
+          }
+        }
+        if (url.pathname.endsWith("/coordinator")) {
+          if (failSave)
+            return json(
+              { error: { message: "Coordinator update failed" } },
+              500,
+            );
+          const id = decodeURIComponent(url.pathname.split("/")[3]);
+          let owner = coordinators.find((item) => item.thread_id === id);
+          if (!owner) {
+            owner = { ...thread(id), role: "coordinator", auto_followup: true };
+            coordinators.push(owner);
+          }
+          if (request.method === "PATCH")
+            owner.auto_followup = (await request.json()).auto_followup;
+          return json(owner);
+        }
+        if (request.method === "PUT") {
+          if (failSave)
+            return json(
+              {
+                error: { message: "Invalid server directory", code: "invalid" },
+              },
+              400,
+            );
+          return json({ source_digest: "saved" });
+        }
+        if (url.pathname.endsWith("configuration-preview"))
+          return json({
+            configuration: {
+              agent_source: { id: "agent-main" },
+              environment_profile_id: "environment-native",
+            },
+            provenance: {},
+          });
+        return json(thread("created"));
+      }
+      if (url.pathname === "/api/projects") return json(projects);
+      const owner = coordinators.find(
+        (item) =>
+          url.pathname === `/api/threads/${encodeURIComponent(item.thread_id)}`,
+      );
+      if (owner) return json({ thread: owner, deferred_requests: [] });
+      if (url.pathname === "/api/setup")
+        return json({ suggested_project_path: cwd });
+      if (url.pathname === "/api/status")
+        return json({ features: { host_files: false } });
+      if (url.pathname === "/api/configuration/sources")
+        return json({ sources: [] });
+      if (url.pathname === "/api/selectors")
+        return json({
+          agents: [],
+          environments: [],
+          sidekick_enabled: sidekickEnabled,
+        });
+      const activeThread = activeThreads.find(
+        (item) =>
+          url.pathname === `/api/threads/${encodeURIComponent(item.thread_id)}`,
+      );
+      if (activeThread) return json({ thread: activeThread });
+      const worker = workerThreads.find(
+        (item) => url.pathname === `/api/threads/${item.thread_id}`,
+      );
+      if (worker) return json({ thread: worker });
+      if (url.pathname === "/api/threads/selected-old")
+        return json({ thread: thread("selected-old") });
+      if (url.pathname === "/api/threads/activity") {
+        activity.push(url);
+        if (
+          url.searchParams.get("limit") === "30" &&
+          url.searchParams.get("include_active") === "true" &&
+          !url.searchParams.has("coordinator_thread_id")
+        ) {
+          if (failMore)
+            return json({ error: { message: "Recent list unavailable" } }, 503);
+          const project = url.searchParams.get("project_id");
+          const scoped = (item: ReturnType<typeof thread>) =>
+            !item.archived &&
+            (!project || item.configuration.project_id === project);
+          const active = activeThreads.filter(scoped);
+          const rows = recentThreads.filter(
+            (item) =>
+              scoped(item) &&
+              !active.some((other) => other.thread_id === item.thread_id),
+          );
+          const offset = Number(
+            url.searchParams.get("cursor")?.split("-").at(-1) ?? 0,
+          );
+          return json({
+            rows: rows.slice(offset, offset + 1).map((item) => ({
+              thread: item,
+              project_name: projects.find(
+                (p) => p.project_id === item.configuration.project_id,
+              )?.name,
+            })),
+            active_rows: offset ? [] : active.map((item) => ({ thread: item })),
+            next_cursor:
+              offset + 1 < rows.length ? `recent-${offset + 1}` : null,
+            total: rows.length + active.length,
+          });
+        }
+        if (url.searchParams.get("query"))
+          return json(
+            workerThreads.length
+              ? {
+                  rows: workerThreads.map((item) => ({
+                    thread: item,
+                    project_name: "One",
+                  })),
+                  next_cursor: null,
+                  total: workerThreads.length,
+                }
+              : page(["Global match"], null, "project-two"),
+          );
+        if (url.searchParams.get("coordinator_thread_id")) {
+          if (failMore)
+            return json({ error: { message: "Workers unavailable" } }, 503);
+          const offset = url.searchParams.get("cursor") ? 5 : 0;
+          return json({
+            rows: workerThreads
+              .filter(
+                (item) =>
+                  item.coordinator_thread_id ===
+                  url.searchParams.get("coordinator_thread_id"),
+              )
+              .slice(offset, offset + 5)
+              .map((item) => ({ thread: item, project_name: "One" })),
+            active_rows: workerThreads
+              .filter(
+                (item) =>
+                  item.root_activity.state !== "inactive" &&
+                  item.coordinator_thread_id ===
+                    url.searchParams.get("coordinator_thread_id"),
+              )
+              .map((item) => ({ thread: item, project_name: "One" })),
+            next_cursor:
+              !offset && workerThreads.length > 5 ? "workers-next" : null,
+            total: workerThreads.length,
+          });
+        }
+        if (url.searchParams.get("cursor")) {
+          request.signal.addEventListener("abort", () => {
+            pageAborted = true;
+          });
+          if (pauseMore) await pauseMore;
+          if (failMore)
+            return json(
+              { error: { message: "Page temporarily unavailable" } },
+              503,
+            );
+          const result = page(["Older one", "Older two"]);
+          result.rows.push(
+            ...workerThreads
+              .slice(1)
+              .map((item) => ({ thread: item, project_name: "One" })),
+          );
+          return json(result);
+        }
+        if (url.searchParams.get("project_id") === "project-one") {
+          if (pauseActivity) await pauseActivity;
+          const result = page(
+            [recentTitle, "Recent 2", "Recent 3", "Recent 4", "Recent 5"],
+            "one-next",
+          );
+          result.rows = [
+            ...coordinators.filter((item) => !item.archived),
+            ...workerThreads.slice(0, 1),
+          ]
+            .map((item) => ({ thread: item, project_name: "One" }))
+            .concat(
+              result.rows.filter(
+                (row) =>
+                  !coordinators.some(
+                    (item) => item.thread_id === row.thread.thread_id,
+                  ),
+              ),
+            );
+          return json(result);
+        }
+        if (url.searchParams.get("project_id") === "project-two")
+          return json(page(["Other project"], null, "project-two"));
+        if (url.searchParams.get("project_scope") === "unavailable")
+          return json(page(["Missing project task"], null, "project-missing"));
+        return json(page(["Projectless task"], null, null));
+      }
+      throw new Error(`Unexpected request: ${request.method} ${url}`);
+    }),
+  );
+  queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Infinity },
+      mutations: { retry: false },
+    },
+  });
+});
+const elementFromPoint = document.elementFromPoint;
+afterEach(async () => {
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: elementFromPoint,
+  });
+  cleanup();
+  await i18n.changeLanguage("en");
+  queryClient.clear();
+  vi.unstubAllGlobals();
+});
+function LiveNavigation() {
+  useLiveWorkbench({ display_name: "Test", color: "#000000" }, false, () => {});
+  return <ConversationNavigation />;
+}
+function Location() {
+  const location = useLocation();
+  return (
+    <output aria-label="Current route">
+      {location.pathname}
+      {location.search}
+    </output>
+  );
+}
+function TrackDraft({ draft }: { draft: ThreadDraft }) {
+  useTrackUnsent("old-draft", draft);
+  return null;
+}
+function mount(
+  path = "/",
+  live = false,
+  results: ResultTracker | null = null,
+  draft?: ThreadDraft,
+) {
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TransportContext value={createTransport("test", () => {})}>
+        <MemoryRouter initialEntries={[path]}>
+          <ResultsContext value={results}>
+            <UnsentProvider>
+              {draft && <TrackDraft draft={draft} />}
+              <ChatSearchProvider>
+                {live ? <LiveNavigation /> : <ConversationNavigation />}
+              </ChatSearchProvider>
+            </UnsentProvider>
+          </ResultsContext>
+          <Location />
+        </MemoryRouter>
+      </TransportContext>
+    </QueryClientProvider>,
+  );
+}
+const groupNames = () =>
+  [...document.querySelectorAll("[data-project-key]")].map((element) =>
+    element.getAttribute("aria-label"),
+  );
+
+it("switches search language without losing scope, focus, loaded history or the selected chat", async () => {
+  mount("/threads/selected-old");
+  const user = userEvent.setup();
+  await screen.findByText("Recent 5");
+  await user.click(
+    screen.getByRole("button", { name: "Show more chats in One" }),
+  );
+  const older = await screen.findByRole("link", { name: "Older two" });
+  const selected = screen.getByRole("link", { name: "selected-old" });
+  await user.click(screen.getByRole("button", { name: "Search chats" }));
+  const search = screen.getByRole("searchbox", { name: "Find chats" });
+  await user.click(screen.getByRole("combobox", { name: "Project scope" }));
+  const projectSearch = screen.getByRole("combobox", { name: "Find project" });
+  await user.type(projectSearch, "Tw");
+  const beforeFilterSwitch = vi.mocked(fetch).mock.calls.length;
+  await act(() => i18n.changeLanguage("zh-CN"));
+  expect(screen.getByRole("combobox", { name: "查找项目" })).toBe(
+    projectSearch,
+  );
+  expect((projectSearch as HTMLInputElement).value).toBe("Tw");
+  expect(document.activeElement).toBe(projectSearch);
+  expect(vi.mocked(fetch).mock.calls).toHaveLength(beforeFilterSwitch);
+  await user.click(screen.getByRole("option", { name: "Two" }));
+  await user.type(search, "match");
+  const match = await screen.findByRole("link", { name: "Global match" });
+  expect(activity.at(-1)?.searchParams.get("project_id")).toBe("project-two");
+  const beforeSwitch = vi.mocked(fetch).mock.calls.length;
+  await user.keyboard("{ArrowDown}");
+  expect(document.activeElement).toBe(match);
+  await act(() => i18n.changeLanguage("en"));
+  expect(screen.getByRole("searchbox", { name: "Find chats" })).toBe(search);
+  expect((search as HTMLInputElement).value).toBe("match");
+  expect(
+    screen.getByRole("combobox", { name: "Project scope: Two" }),
+  ).toBeTruthy();
+  expect(document.activeElement).toBe(match);
+  expect(vi.mocked(fetch).mock.calls).toHaveLength(beforeSwitch);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.getByRole("link", { name: "Older two" })).toBe(older);
+  expect(screen.getByRole("link", { name: "selected-old" })).toBe(selected);
+  expect(selected.getAttribute("aria-current")).toBe("page");
+  expect(screen.getByLabelText("Current route").textContent).toBe(
+    "/threads/selected-old",
+  );
+  await user.click(screen.getByRole("button", { name: "One" }));
+  await act(() => i18n.changeLanguage("zh-CN"));
+  expect(
+    screen.getByRole("button", { name: "One" }).getAttribute("aria-expanded"),
+  ).toBe("false");
+  expect(writes).toHaveLength(0);
+});
+
+it("translates an active keyboard reorder announcement without resetting its preview", async () => {
+  mount();
+  const handle = await screen.findByRole("button", { name: "One" });
+  fireEvent.keyDown(handle, { key: " ", altKey: true });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  const calls = vi.mocked(fetch).mock.calls.length;
+  await act(() => i18n.changeLanguage("zh-CN"));
+  expect(groupNames()).toEqual(["Two", "One"]);
+  expect(document.activeElement).toBe(handle);
+  expect(screen.getByRole("status", { name: "" }).textContent).toBe(
+    "项目位置：第 2 个，共 2 个。",
+  );
+  expect(vi.mocked(fetch).mock.calls).toHaveLength(calls);
+  fireEvent.keyDown(handle, { key: "Enter" });
+  expect(screen.getByRole("status", { name: "" }).textContent).toBe(
+    "项目排序已保存在此浏览器中。",
+  );
+  expect(
+    JSON.parse(localStorage.getItem("a13n-harness-ui.project-order")!),
+  ).toEqual(["project-two", "project-one"]);
+  expect(writes).toHaveLength(0);
+});
+
+it("keeps expanded workers and authored titles intact through language changes", async () => {
+  coordinators = [
+    { ...thread("Coordinator"), role: "coordinator", auto_followup: true },
+  ];
+  workerThreads = [
+    {
+      ...thread("worker-1"),
+      title: "Untitled chat",
+      coordinator_thread_id: "Coordinator",
+      role: "worker",
+    },
+  ];
+  mount("/threads/worker-1");
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole("button", {
+      name: "Expand workers for Coordinator",
+    }),
+  );
+  const worker = await screen.findByRole("link", { name: "Untitled chat" });
+  const coordinator = screen.getByRole("link", { name: "Coordinator" });
+  const calls = vi.mocked(fetch).mock.calls.length;
+  await act(() => i18n.changeLanguage("zh-CN"));
+  expect(screen.getByRole("link", { name: /^Coordinator\s*协调者$/ })).toBe(
+    coordinator,
+  );
+  expect(within(coordinator).getByText("Coordinator").tagName).toBe("STRONG");
+  expect(screen.getByRole("link", { name: "Untitled chat" })).toBe(worker);
+  expect(worker.getAttribute("aria-current")).toBe("page");
+  expect(
+    screen
+      .getByRole("button", { name: "收起 Coordinator 的工作聊天" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  expect(vi.mocked(fetch).mock.calls).toHaveLength(calls);
+  expect(writes).toHaveLength(0);
+});
+
+it("lazily fetches five rows per expanded project and preserves each page through collapse and global search", async () => {
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  await screen.findByText("Recent 5");
+  expect(activity).toHaveLength(1);
+  expect(activity[0].searchParams.get("limit")).toBe("5");
+  expect(
+    within(screen.getByRole("region", { name: "One" })).queryAllByRole(
+      "heading",
+    ),
+  ).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Two" }));
+  await screen.findByText("Other project");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show more chats in One" }),
+  );
+  await screen.findByText("Older two");
+  expect(
+    activity.filter(
+      (url) => url.searchParams.get("project_id") === "project-two",
+    ),
+  ).toHaveLength(1);
+  expect(activity.at(-1)?.searchParams.get("cursor")).toBe("one-next");
+  fireEvent.click(screen.getByRole("button", { name: "One" }));
+  expect(screen.queryByRole("link", { name: "Older two" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "One" }));
+  expect(screen.getByRole("link", { name: "Older two" })).toBeTruthy();
+  const calls = activity.length;
+  if (!screen.queryByRole("searchbox"))
+    fireEvent.click(screen.getByRole("button", { name: "Search chats" }));
+  fireEvent.change(screen.getByRole("searchbox"), {
+    target: { value: "match" },
+  });
+  await screen.findByText("Global match");
+  expect(activity).toHaveLength(calls + 1);
+  expect(activity.at(-1)?.searchParams.has("project_id")).toBe(false);
+  expect(screen.queryByRole("button", { name: "One" })).toBeNull();
+  if (!screen.queryByRole("searchbox"))
+    fireEvent.click(screen.getByRole("button", { name: "Search chats" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close search" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.getByRole("link", { name: "Older two" })).toBeTruthy();
+  expect(activity).toHaveLength(calls + 1);
+});
+
+it("locates a deep-linked selected row without fetching preceding pages and preserves explicit collapse", async () => {
+  mount("/threads/selected-old");
+  await screen.findByText("Recent 5");
+  expect(
+    screen
+      .getByRole("link", { name: "selected-old" })
+      .getAttribute("aria-current"),
+  ).toBe("page");
+  expect(screen.queryByText("Selected chat - outside this page")).toBeNull();
+  expect(activity).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "One" }));
+  await act(() =>
+    queryClient.invalidateQueries({ queryKey: ["thread", "selected-old"] }),
+  );
+  expect(
+    screen.getByRole("button", { name: "One" }).getAttribute("aria-expanded"),
+  ).toBe("false");
+});
+
+it("keeps failed pagination local, retries it, and queries projectless and unavailable groups explicitly", async () => {
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  await screen.findByText("Recent 5");
+  failMore = true;
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show more chats in One" }),
+  );
+  await screen.findByText("Page temporarily unavailable");
+  expect(screen.getByText("Recent 5")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Two" }));
+  await screen.findByText("Other project");
+  failMore = false;
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show more chats in One" }),
+  );
+  await screen.findByText("Older two");
+  fireEvent.click(screen.getByRole("button", { name: "Without a project" }));
+  await screen.findByText("Projectless task");
+  expect(activity.at(-1)?.searchParams.get("project_scope")).toBe(
+    "projectless",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Unavailable projects" }));
+  await screen.findByText("Missing project task");
+  expect(activity.at(-1)?.searchParams.get("project_scope")).toBe(
+    "unavailable",
+  );
+  expect(
+    activity.every(
+      (url) => url.searchParams.get("include_archived") === "false",
+    ),
+  ).toBe(true);
+  expect(
+    screen.queryByRole("checkbox", { name: "Include archived" }),
+  ).toBeNull();
+  expect(screen.queryByRole("button", { name: "New chat" })).toBeNull();
+});
+
+it("reorders whole project groups with keyboard, cancels preview, and persists only in this browser", async () => {
+  const first = mount();
+  const handle = await screen.findByRole("button", { name: "One" });
+  fireEvent.keyDown(handle, { key: " ", altKey: true });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  expect(groupNames()).toEqual(["Two", "One"]);
+  fireEvent.keyDown(handle, { key: "Escape" });
+  expect(groupNames()).toEqual(["One", "Two"]);
+  expect(localStorage.getItem("a13n-harness-ui.project-order")).toBeNull();
+  fireEvent.keyDown(handle, { key: " ", altKey: true });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  fireEvent.keyDown(handle, { key: "Enter" });
+  expect(
+    JSON.parse(localStorage.getItem("a13n-harness-ui.project-order")!),
+  ).toEqual(["project-two", "project-one"]);
+  expect(writes).toHaveLength(0);
+  first.unmount();
+  mount();
+  await screen.findByRole("button", { name: "One" });
+  expect(groupNames()).toEqual(["Two", "One"]);
+});
+
+it("uses the existing validated source publication to add a project without creating a thread", async () => {
+  mount();
+  fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(
+    within(dialog).queryByRole("combobox", { name: "Default folder" }),
+  ).toBeNull();
+  fireEvent.change(
+    within(dialog).getByRole("textbox", { name: "Project name" }),
+    { target: { value: "Example: workspace" } },
+  );
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add folder" }));
+  fireEvent.change(
+    within(dialog).getByRole("textbox", { name: "Server directory" }),
+    { target: { value: "/srv/my project" } },
+  );
+  expect(
+    within(dialog).getByRole("combobox", { name: "Default folder" })
+      .textContent,
+  ).toContain("/srv/my project");
+  failSave = true;
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add project" }));
+  await screen.findByText("Invalid server directory");
+  expect(
+    (
+      within(dialog).getByRole("textbox", {
+        name: "Project name",
+      }) as HTMLInputElement
+    ).value,
+  ).toBe("Example: workspace");
+  failSave = false;
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add project" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(writes).toHaveLength(2);
+  expect(
+    writes.every(
+      (request) =>
+        request.method === "PUT" &&
+        decodeURIComponent(new URL(request.url).pathname).startsWith(
+          "/api/configuration/sources/projects/",
+        ),
+    ),
+  ).toBe(true);
+  expect(writes[0].url).toBe(writes[1].url);
+  const document = parse((await writes[1].json()).content);
+  expect(document).toMatchObject({
+    kind: "project",
+    name: "Example: workspace",
+    roots: [{ path: "/srv/my project" }],
+    defaults: {},
+  });
+  expect(document.position).toBeUndefined();
+});
+
+it("opens a local blank chat in the selected project without a creation dialog or write", async () => {
+  mount();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "New chat in Two" }),
+  );
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByLabelText("Current route").textContent).toBe(
+    "/new?project=project-two",
+  );
+  expect(writes).toHaveLength(0);
+});
+
+it("ignores corrupt or stale browser ordering without hiding newly added projects", async () => {
+  localStorage.setItem(
+    "a13n-harness-ui.project-order",
+    JSON.stringify(["project-removed", "project-two", "project-two", 42]),
+  );
+  localStorage.setItem("a13n-harness-ui.project-expansion", "invalid json");
+  mount();
+  await screen.findByRole("button", { name: "One" });
+  expect(groupNames()).toEqual(["Two", "One"]);
+});
+
+it("retains keyboard focus when a project DOM group moves", async () => {
+  mount();
+  const handle = await screen.findByRole("button", { name: "One" });
+  handle.focus();
+  fireEvent.keyDown(handle, { key: " ", altKey: true });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(handle);
+  fireEvent.keyDown(handle, { key: "Enter" });
+  expect(groupNames()).toEqual(["Two", "One"]);
+});
+
+it("captures pointer drags on the stable scroller and never turns a click into a move", async () => {
+  mount();
+  const handle = await screen.findByRole("button", { name: "One" });
+  const scroller = document.querySelector<HTMLElement>(
+    "[data-project-scroll]",
+  )!;
+  scroller.setPointerCapture = vi.fn();
+  scroller.getBoundingClientRect = () =>
+    ({
+      left: 0,
+      top: 0,
+      right: 220,
+      bottom: 800,
+      width: 220,
+      height: 800,
+    }) as DOMRect;
+  const target = document.querySelector<HTMLElement>(
+    '[data-project-key="project-two"]',
+  )!;
+  target.getBoundingClientRect = () =>
+    ({
+      left: 0,
+      top: 40,
+      right: 220,
+      bottom: 120,
+      width: 220,
+      height: 80,
+    }) as DOMRect;
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: () => target,
+  });
+  const point = (
+    element: HTMLElement,
+    kind: "pointerDown" | "pointerMove" | "pointerUp",
+    x: number,
+    y: number,
+    buttons = kind === "pointerUp" ? 0 : 1,
+  ) => {
+    const event = new MouseEvent(
+      kind.replace(/[A-Z]/, (letter) => letter.toLowerCase()),
+      {
+        bubbles: true,
+        button: 0,
+        buttons,
+        clientX: x,
+        clientY: y,
+      },
+    );
+    Object.defineProperty(event, "pointerId", { value: 1 });
+    fireEvent(element, event);
+  };
+  point(handle, "pointerDown", 10, 10);
+  point(scroller, "pointerMove", 12, 11);
+  point(scroller, "pointerUp", 12, 11);
+  expect(localStorage.getItem("a13n-harness-ui.project-order")).toBeNull();
+  const initialExpanded = handle.getAttribute("aria-expanded");
+  fireEvent.click(handle);
+  expect(handle.getAttribute("aria-expanded")).not.toBe(initialExpanded);
+  const expandedBeforeDrag = handle.getAttribute("aria-expanded");
+  // A press released outside the scroller must not start a later hover drag.
+  point(handle, "pointerDown", 10, 10);
+  point(scroller, "pointerMove", 50, 100, 0);
+  expect(groupNames()).toEqual(["One", "Two"]);
+  expect(scroller.setPointerCapture).not.toHaveBeenCalled();
+  point(handle, "pointerDown", 10, 10);
+  expect(scroller.setPointerCapture).not.toHaveBeenCalled();
+  point(scroller, "pointerMove", 50, 100);
+  expect(scroller.setPointerCapture).toHaveBeenCalledWith(1);
+  // The list stays still under the pointer; commit exactly once on release.
+  expect(groupNames()).toEqual(["One", "Two"]);
+  point(scroller, "pointerUp", 50, 100);
+  expect(groupNames()).toEqual(["Two", "One"]);
+  fireEvent.click(handle, { detail: 1 });
+  expect(handle.getAttribute("aria-expanded")).toBe(expandedBeforeDrag);
+  expect(screen.queryByRole("button", { name: "Reorder One" })).toBeNull();
+  expect(
+    JSON.parse(localStorage.getItem("a13n-harness-ui.project-order")!),
+  ).toEqual(["project-two", "project-one"]);
+  expect(writes).toHaveLength(0);
+});
+
+it("does not cancel an in-flight Show more when a summary event refreshes navigation", async () => {
+  mount("/", true);
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  await screen.findByText("Recent 5");
+  let release!: () => void;
+  pauseMore = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show more chats in One" }),
+  );
+  await waitFor(() =>
+    expect(activity.at(-1)?.searchParams.get("cursor")).toBe("one-next"),
+  );
+  recentTitle = "Renamed during pagination";
+  act(() => {
+    vi.mocked(watchSummary).mock.calls.at(-1)![1]();
+    vi.mocked(watchSummary).mock.calls.at(-1)![1]();
+  });
+  expect(pageAborted).toBe(false);
+  await act(async () => release());
+  await screen.findByText("Older two");
+  await screen.findByText("Renamed during pagination");
+  expect(screen.queryByText("Recent 1")).toBeNull();
+  expect(screen.getByText("Older two")).toBeTruthy();
+  expect(activity).toHaveLength(4); // first + next, then one coalesced two-page refresh
+  expect(pageAborted).toBe(false);
+});
+
+it("scopes the search dialog without resetting the sidebar's loaded pages", async () => {
+  mount();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "One" }));
+  await screen.findByText("Recent 5");
+  await user.click(
+    screen.getByRole("button", { name: "Show more chats in One" }),
+  );
+  await screen.findByText("Older two");
+  const calls = activity.length;
+  const trigger = screen.getByRole("button", { name: "Search chats" });
+  await user.click(trigger);
+  const search = screen.getByRole("searchbox", { name: "Find chats" });
+  await waitFor(() => expect(document.activeElement).toBe(search));
+  expect(activity).toHaveLength(calls);
+  await user.click(screen.getByRole("combobox", { name: "Project scope" }));
+  await user.click(await screen.findByRole("option", { name: "Two" }));
+  expect(activity).toHaveLength(calls);
+  fireEvent.change(search, { target: { value: "match" } });
+  await screen.findByText("Global match");
+  expect(activity.at(-1)?.searchParams.get("project_id")).toBe("project-two");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(document.activeElement).toBe(trigger);
+  expect(screen.getByRole("link", { name: "Older two" })).toBeTruthy();
+  expect(activity).toHaveLength(calls + 1);
+  await user.click(trigger);
+  expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("");
+  expect(screen.getByRole("combobox", { name: "Project scope" })).toBeTruthy();
+  expect(
+    screen.queryByRole("button", { name: "Clear project filter" }),
+  ).toBeNull();
+  fireEvent.change(screen.getByRole("searchbox"), {
+    target: { value: "match" },
+  });
+  const match = await screen.findByRole("link", { name: "Global match" });
+  await user.keyboard("{ArrowDown}");
+  expect(document.activeElement).toBe(match);
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.getByText("/threads/Global%20match")).toBeTruthy();
+});
+
+it("preserves status labels, title tooltips and independent action menus from the polished navigation", async () => {
+  vi.mocked(fetch).mockImplementation(async (input) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === "/api/projects") return json(projects);
+    if (url.pathname === "/api/threads/activity")
+      return json({
+        rows: [
+          { thread: thread("Review configuration"), pending_decision: true },
+          {
+            thread: {
+              ...thread("Implement settings"),
+              root_activity: { state: "running" },
+            },
+          },
+          {
+            thread: {
+              ...thread("Check provider"),
+              last_execution: {
+                execution_id: "receipt-failed",
+                status: "failed",
+                submitted_at: "2026-01-01T00:00:00Z",
+              },
+            },
+          },
+        ],
+        next_cursor: null,
+      });
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  mount();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "One" }));
+  expect(
+    await screen.findByRole("link", {
+      name: /Review configuration.*Needs your answer/,
+    }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("link", { name: /Implement settings.*Running/ }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("link", { name: /Check provider.*Failed/ }),
+  ).toBeTruthy();
+  expect(screen.getByTitle("Review configuration")).toBeTruthy();
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Review configuration" }),
+  );
+  expect(
+    await screen.findByRole("menuitem", { name: "Rename chat" }),
+  ).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: "Share chat" })).toBeTruthy();
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Actions for One" }));
+  expect(
+    await screen.findByRole("menuitem", { name: "Settings" }),
+  ).toBeTruthy();
+  await user.keyboard("{Escape}");
+  expect(
+    screen.getByRole("button", { name: "One" }).getAttribute("aria-expanded"),
+  ).toBe("true");
+});
+
+it("does not claim empty search results when the list fails", async () => {
+  mount();
+  await screen.findByRole("button", { name: "One" });
+  vi.mocked(fetch).mockResolvedValue(
+    json({ error: { message: "Chats unavailable" } }, 503),
+  );
+  if (!screen.queryByRole("searchbox"))
+    fireEvent.click(screen.getByRole("button", { name: "Search chats" }));
+  fireEvent.change(screen.getByRole("searchbox", { name: "Find chats" }), {
+    target: { value: "missing" },
+  });
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Chats unavailable",
+  );
+  expect(screen.queryByText("No matching chats.")).toBeNull();
+  expect(screen.queryByText("No chats yet")).toBeNull();
+});
+
+it("keeps rows, title and DOM identity across a failed background refresh", async () => {
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  const original = await screen.findByRole("link", { name: "Recent 1" });
+  const scroller = document.querySelector<HTMLElement>(
+    "[data-project-scroll]",
+  )!;
+  scroller.scrollTop = 40;
+  const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+  let release!: () => void;
+  const pause = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const request = input as Request;
+    if (request.url.includes("/api/threads/activity")) {
+      await pause;
+      return json({ error: { message: "Archive filter unavailable" } }, 503);
+    }
+    return originalFetch(input, init);
+  });
+  act(() => {
+    void queryClient.invalidateQueries({ queryKey: ["threads"] });
+  });
+  expect(screen.getByRole("link", { name: "Recent 1" })).toBe(original);
+  expect(screen.queryByLabelText("Loading chats")).toBeNull();
+  expect(screen.getByRole("button", { name: "One" }).textContent).toBe("One");
+  expect(scroller.scrollTop).toBe(40);
+  await act(async () => release());
+  await screen.findByText("Archive filter unavailable");
+  expect(screen.getByRole("link", { name: "Recent 1" })).toBe(original);
+});
+
+it("never mixes archived rows into ordinary navigation", async () => {
+  const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+  let pause: Promise<void> | null = null;
+  let release!: () => void;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const request = input as Request;
+    if (request.url.includes("/api/threads/activity")) {
+      if (pause) await pause;
+      return json({
+        rows: [
+          { thread: thread("Active") },
+          { thread: { ...thread("Archived"), archived: true } },
+        ],
+        next_cursor: null,
+      });
+    }
+    return originalFetch(input, init);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  await screen.findByRole("link", { name: "Active" });
+  expect(screen.queryByRole("link", { name: /^Archived/ })).toBeNull();
+  const active = screen.getByRole("link", { name: "Active" });
+  pause = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  act(() => {
+    void queryClient.invalidateQueries({ queryKey: ["threads"] });
+  });
+  expect(screen.queryByRole("link", { name: /^Archived/ })).toBeNull();
+  expect(screen.getByRole("link", { name: "Active" })).toBe(active);
+  await act(async () => release());
+});
+
+it("targets execution refreshes without invalidating settings or native queries", async () => {
+  queryClient.setQueryData(["sources"], { sources: [] });
+  queryClient.setQueryData(["native", "files"], []);
+  queryClient.setQueryData(["thread", "thread-other", "detail"], {});
+  queryClient.setQueryData(["thread", "thread-changed", "detail"], {});
+  mount("/", true);
+  await screen.findByRole("button", { name: "One" });
+  act(() =>
+    vi.mocked(watchSummary).mock.calls.at(-1)![1]({
+      kind: "root_operation",
+      root_thread_id: "thread-changed",
+      thread_id: "thread-changed",
+      epoch: "epoch",
+      sequence: 1,
+    }),
+  );
+  expect(queryClient.getQueryState(["sources"])?.isInvalidated).toBe(false);
+  expect(queryClient.getQueryState(["native", "files"])?.isInvalidated).toBe(
+    false,
+  );
+  expect(
+    queryClient.getQueryState(["thread", "thread-other", "detail"])
+      ?.isInvalidated,
+  ).toBe(false);
+  await waitFor(() =>
+    expect(
+      queryClient.getQueryState(["thread", "thread-changed", "detail"])
+        ?.isInvalidated,
+    ).toBe(true),
+  );
+});
+
+it("puts the current server directory first by default and on reset, while respecting explicit browser order", async () => {
+  cwd = "/two";
+  const user = userEvent.setup();
+  const view = mount();
+  await waitFor(() => expect(groupNames()).toEqual(["Two", "One"]));
+  expect(writes).toHaveLength(0);
+  view.unmount();
+  localStorage.setItem(
+    "a13n-harness-ui.project-order",
+    JSON.stringify(["project-one", "project-two"]),
+  );
+  mount();
+  await screen.findByRole("button", { name: "One" });
+  expect(groupNames()).toEqual(["One", "Two"]);
+  await user.click(screen.getByRole("button", { name: "Actions for One" }));
+  await user.click(
+    await screen.findByRole("menuitem", {
+      name: "Reset order",
+    }),
+  );
+  expect(groupNames()).toEqual(["Two", "One"]);
+  expect(writes).toHaveLength(0);
+});
+
+it("opens project rename directly from the secondary menu without expanding or navigating", async () => {
+  const user = userEvent.setup();
+  mount();
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for One" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  await screen.findByRole("dialog", { name: "Rename project" });
+  expect(
+    screen
+      .getByRole("button", { name: "One", hidden: true })
+      .getAttribute("aria-expanded"),
+  ).toBe("false");
+  expect(activity).toHaveLength(0);
+  expect(writes).toHaveLength(0);
+});
+
+it("shows every active chat before five recent rows and reconciles completion without duplicates", async () => {
+  activeThreads = Array.from({ length: 6 }, (_, index) => ({
+    ...thread(`Active ${index}`),
+    root_activity: { state: index === 0 ? "preparing" : "running" },
+  }));
+  mount("/threads/Active%200");
+  const project = await screen.findByRole("region", { name: "One" });
+  await within(project).findByRole("link", { name: /Active 5/ });
+  expect(
+    within(project).queryByRole("heading", { name: /Running/ }),
+  ).toBeNull();
+  const runningLinks = () =>
+    within(project)
+      .getAllByRole("link")
+      .filter((link) => /Running|Preparing/.test(link.textContent ?? ""));
+  const selectedRow = within(project).getByRole("link", { name: /Active 0/ });
+  expect(runningLinks().map((link) => link.textContent)).toEqual(
+    activeThreads.map((item) => expect.stringContaining(item.title)),
+  );
+  expect(within(project).getAllByRole("link")).toHaveLength(11);
+  expect(within(project).queryByText(/outside this page/)).toBeNull();
+  expect(
+    activity
+      .find((url) => url.searchParams.get("project_id") === "project-one")
+      ?.searchParams.get("include_active"),
+  ).toBe("true");
+
+  // More applies only to inactive history; repeated active_rows must not duplicate.
+  fireEvent.click(within(project).getByRole("button", { name: /Show more/ }));
+  await within(project).findByRole("link", { name: /Older one/ });
+  expect(runningLinks()).toHaveLength(6);
+  expect(within(project).getAllByRole("link")).toHaveLength(13);
+
+  // Live presentation changes do not trigger a frontend re-sort or touch request.
+  activeThreads[1] = { ...activeThreads[1], title: "Active 1 progress" };
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey: ["threads"] });
+  });
+  await waitFor(() =>
+    expect(runningLinks().map((link) => link.textContent)).toEqual(
+      activeThreads.map((item) => expect.stringContaining(item.title)),
+    ),
+  );
+  activeThreads = activeThreads.slice(1);
+  recentTitle = "Active 0";
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey: ["threads"] });
+  });
+  await waitFor(() => expect(runningLinks()).toHaveLength(5));
+  expect(
+    within(project).getAllByRole("link", { name: /Active 0/ }),
+  ).toHaveLength(1);
+  expect(within(project).queryByText(/outside this page/)).toBeNull();
+  expect(within(project).getByRole("link", { name: /Active 0/ })).toBe(
+    selectedRow,
+  );
+  expect(writes).toEqual([]);
+});
+
+it("keeps the selected lifecycle observation across pagination but accepts a refreshed first page", async () => {
+  activeThreads = [
+    { ...thread("Selected"), root_activity: { state: "running" } },
+  ];
+  mount("/threads/Selected");
+  const project = await screen.findByRole("region", { name: "One" });
+  await within(project).findByRole("link", { name: /Selected.*Running/ });
+  const row = within(project).getByRole("link", { name: /Selected/ });
+
+  await act(async () => {
+    queryClient.setQueryData(["thread", "Selected", "detail"], {
+      thread: thread("Selected"),
+    });
+  });
+  await waitFor(() => expect(within(row).queryByText("Running")).toBeNull());
+  const more = within(project).getByRole("button", { name: /Show more/ });
+  expect(more.textContent).toBe("Show more");
+  expect(more.getAttribute("title")).toBe("Show more chats in One");
+  fireEvent.click(more);
+  await within(project).findByRole("link", { name: /Older one/ });
+  expect(within(row).queryByText("Running")).toBeNull();
+  expect(within(project).getByRole("link", { name: /Selected/ })).toBe(row);
+
+  // A real first-page refresh is a newer observation, unlike an appended page.
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await within(row).findByText("Running");
+  expect(within(project).getByRole("link", { name: /Selected/ })).toBe(row);
+});
+
+it("pins off-page unread results, counts collapsed groups, and keeps running dots independent of archive and pagination", async () => {
+  const results = new ResultTracker(createTransport("test", () => {}));
+  vi.spyOn(results, "invalidate").mockImplementation(() => {});
+  const completion = {
+    version: 1,
+    run_id: "run-done",
+    continuation_id: "a".repeat(64),
+    completed_at: "2026-09-16T00:00:00Z",
+  };
+  const unread = {
+    ...thread("Off-page result"),
+    completion,
+  } as Schema<"ThreadSummary">;
+  const running = {
+    ...thread("Running result"),
+    root_activity: { state: "running", run_id: "run-next" },
+    completion,
+  } as Schema<"ThreadSummary">;
+  const archived = {
+    ...thread("Archived result"),
+    archived: true,
+    completion,
+  } as Schema<"ThreadSummary">;
+  activeThreads = [
+    {
+      ...thread("Running result"),
+      ...{ completion },
+      root_activity: { state: "running" },
+    },
+  ];
+  for (const item of [unread, running, archived]) {
+    results.observe({ ...item, unread: true, read_state_version: 1 });
+  }
+  mount("/", false, results);
+  const group = await screen.findByRole("region", { name: "One" });
+  expect(within(group).getByLabelText("2 chats with new results")).toBeTruthy();
+  expect(
+    within(group).queryByRole("link", { name: /Off-page result/ }),
+  ).toBeNull();
+  fireEvent.click(
+    within(group).getByRole("button", { name: /^One/, expanded: false }),
+  );
+  await screen.findByText("Recent 5");
+  expect(
+    within(group)
+      .getAllByRole("heading")
+      .map(
+        (heading) => heading.getAttribute("aria-label") ?? heading.textContent,
+      ),
+  ).toEqual(["Active", "New results - 1", "History"]);
+  expect(
+    within(group).getByRole("link", { name: /Running result/ }),
+  ).toBeTruthy();
+  expect(
+    within(group).getAllByRole("img", { name: "New result" }),
+  ).toHaveLength(2);
+  expect(within(group).queryByText("Archived result")).toBeNull();
+  expect(
+    within(group).getAllByRole("link", { name: /Off-page result/ }),
+  ).toHaveLength(1);
+  expect(activity).toHaveLength(1);
+  expect(activity[0].searchParams.get("cursor")).toBeNull();
+  const otherProject = {
+    ...thread("Other project result", "project-two"),
+    completion,
+  } as Schema<"ThreadSummary">;
+  await act(async () => {
+    results.observe({ ...otherProject, unread: true, read_state_version: 1 });
+  });
+  fireEvent.click(
+    within(group).getByRole("button", { name: "Mark all results read in One" }),
+  );
+  await waitFor(() => expect(results.isUnread(unread.thread_id)).toBe(false));
+  expect(results.isUnread(running.thread_id)).toBe(false);
+  expect(results.isUnread(archived.thread_id)).toBe(true);
+  expect(results.isUnread(otherProject.thread_id)).toBe(true);
+  expect(
+    within(group).queryByRole("link", { name: /Off-page result/ }),
+  ).toBeNull();
+  expect(within(group).queryByLabelText(/chats with new results/)).toBeNull();
+  expect(within(group).queryByText(/New results/)).toBeNull();
+  expect(
+    within(group).getByRole("link", { name: /Running result/ }),
+  ).toBeTruthy();
+  expect(
+    within(group)
+      .getAllByRole("heading")
+      .map((heading) => heading.textContent),
+  ).toEqual(["Active", "History"]);
+  activeThreads = [];
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await waitFor(() =>
+    expect(within(group).queryAllByRole("heading")).toEqual([]),
+  );
+  expect(writes).toEqual([]);
+  vi.restoreAllMocks();
+});
+
+it("opens unvisited drafts on demand and refreshes only discovery on a draft hint", async () => {
+  unsentThreads = [
+    { ...thread("old-draft"), root_activity: { state: "running" } },
+    { ...thread("archived-draft"), archived: true },
+  ];
+  unsentDrafts = unsentThreads.map((item) => ({
+    thread_id: item.thread_id,
+    draft_id: `draft-${item.thread_id}`,
+    unsent_since: "2026-09-21T10:00:00Z",
+  }));
+  mount("/", true);
+  const trigger = await screen.findByRole("button", { name: "Drafts 1" });
+  expect(screen.queryByRole("dialog", { name: "Drafts" })).toBeNull();
+  expect(activity).toHaveLength(0);
+  fireEvent.click(trigger);
+  const popup = await screen.findByRole("dialog", { name: "Drafts" });
+  const shortcut = within(popup).getByRole("link", { name: /old-draft/ });
+  expect(within(shortcut).getByText("One")).toBeTruthy();
+  expect(within(popup).queryByText("Running")).toBeNull();
+  expect(within(popup).queryByRole("button", { name: /Actions/ })).toBeNull();
+  expect(screen.queryByText("archived-draft")).toBeNull();
+  fireEvent.click(shortcut);
+  await waitFor(() =>
+    expect(screen.getByLabelText("Current route").textContent).toBe(
+      "/threads/old-draft?compose=1",
+    ),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.getByRole("button", { name: "Drafts 1" })).toBe(trigger);
+  const project = await screen.findByRole("region", { name: "One" });
+  const row = within(project).getByRole("link", { name: /old-draft/ });
+  expect(
+    within(row).getByRole("img", { name: "Draft - Unsent input" }),
+  ).toBeTruthy();
+  expect(within(row).queryByText("Draft")).toBeNull();
+  expect(within(row).getByText("Running")).toBeTruthy();
+  await screen.findByText("Recent 5");
+  const activityCalls = activity.length;
+  unsentDrafts = [];
+  await act(async () => {
+    vi.mocked(watchSummary).mock.calls.at(-1)![1]({
+      kind: "draft",
+      thread_id: "old-draft",
+      epoch: "test",
+      sequence: 1,
+    });
+  });
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Drafts" })).toBe(trigger),
+  );
+  expect(
+    within(row).queryByRole("img", { name: "Draft - Unsent input" }),
+  ).toBeNull();
+  expect(activity).toHaveLength(activityCalls);
+});
+
+it("keeps the entry and project rows stable while local drafts appear and clear", async () => {
+  const user = userEvent.setup();
+  const draft = new ThreadDraft();
+  unsentThreads = [thread("old-draft")];
+  mount("/", false, null, draft);
+  const project = await screen.findByRole("button", { name: "One" });
+  const trigger = screen.getByRole("button", { name: "Drafts" });
+  await user.click(trigger);
+  await screen.findByText("No unsent drafts.");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+  fireEvent.click(screen.getByRole("button", { name: "Search chats" }));
+  const search = screen.getByRole("searchbox");
+  search.focus();
+  act(() => {
+    draft.doc.getText("text").insert(0, "Remember me");
+  });
+  await waitFor(() => expect(trigger.textContent).toContain("1"));
+  expect(screen.getByRole("dialog", { name: "Search chats" })).toBeTruthy();
+  await waitFor(() => expect(document.activeElement).toBe(search));
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.getByRole("button", { name: "One" })).toBe(project);
+  await user.click(trigger);
+  await screen.findByRole("link", { name: /old-draft/ });
+  act(() => {
+    draft.doc.getText("text").delete(0, draft.doc.getText("text").length);
+  });
+  await screen.findByText("No unsent drafts.");
+  expect(screen.getByRole("button", { name: "Drafts" })).toBe(trigger);
+  expect(screen.getByRole("dialog", { name: "Drafts" })).toBeTruthy();
+});
+
+it("refocuses the current draft without dismissing its reminder", async () => {
+  const user = userEvent.setup();
+  const draft = new ThreadDraft();
+  draft.doc.getText("text").insert(0, "Continue writing");
+  unsentThreads = [thread("old-draft")];
+  mount("/threads/old-draft?compose=1", false, null, draft);
+  const editor = document.createElement("textarea");
+  editor.setAttribute("data-composer-editor", "");
+  document.body.append(editor);
+  try {
+    await user.click(await screen.findByRole("button", { name: "Drafts 1" }));
+    const popup = await screen.findByRole("dialog", { name: "Drafts" });
+    await user.click(within(popup).getByRole("link", { name: /old-draft/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(editor));
+    expect(screen.getByRole("button", { name: "Drafts 1" })).toBeTruthy();
+    expect(draft.hasUnsentInput).toBe(true);
+  } finally {
+    editor.remove();
+  }
+});
+
+it("keeps discovery failure inside the popup and supports retry without an empty claim", async () => {
+  failDrafts = true;
+  mount();
+  await screen.findByLabelText("Draft discovery unavailable");
+  expect(screen.queryByText("Draft discovery unavailable")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Drafts/ }));
+  await screen.findByText("Draft discovery unavailable");
+  expect(screen.queryByText("No unsent drafts.")).toBeNull();
+  failDrafts = false;
+  unsentThreads = [thread("old-draft")];
+  unsentDrafts = [
+    {
+      thread_id: "old-draft",
+      draft_id: "draft-one",
+      unsent_since: "2026-09-21T10:00:00Z",
+    },
+  ];
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await screen.findByRole("button", { name: "Drafts 1" });
+  await screen.findByRole("link", { name: /old-draft/ });
+});
+
+it("keeps workers collapsed on direct navigation and pages them separately from ordinary Running and Recent", async () => {
+  sidekickEnabled = true;
+  coordinators = [
+    { ...thread("coordinator-one"), role: "coordinator", auto_followup: true },
+  ];
+  workerThreads = Array.from({ length: 7 }, (_, index) => ({
+    ...thread(`worker-${index + 1}`),
+    coordinator_thread_id: "coordinator-one",
+    role: "worker",
+  }));
+  workerThreads[0].root_activity.state = "running";
+  activeThreads = [
+    { ...thread("ordinary-running"), root_activity: { state: "running" } },
+    workerThreads[0],
+  ];
+  mount("/threads/worker-7");
+  await screen.findByRole("link", { name: /coordinator-one/ });
+  await screen.findByRole("link", { name: /ordinary-running/ });
+  expect(screen.getByRole("link", { name: /ordinary-running/ })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /worker-/ })).toBeNull();
+  expect(
+    activity.filter((url) => url.searchParams.has("coordinator_thread_id")),
+  ).toHaveLength(0);
+  expect(
+    activity
+      .find((url) => url.searchParams.get("project_id") === "project-one")
+      ?.searchParams.get("independent_only"),
+  ).toBe("false");
+  const route = screen.getByLabelText("Current route");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Expand workers for coordinator-one" }),
+  );
+  await screen.findByRole("link", { name: /worker-1/ });
+  expect(screen.getAllByRole("link", { name: /worker-1/ })).toHaveLength(1);
+  expect(screen.getByRole("link", { name: "worker-7" })).toBeTruthy();
+  expect(route.textContent).toBe("/threads/worker-7");
+  const request = activity.find((url) =>
+    url.searchParams.has("coordinator_thread_id"),
+  )!;
+  expect(request.searchParams.get("coordinator_thread_id")).toBe(
+    "coordinator-one",
+  );
+  expect(request.searchParams.get("limit")).toBe("5");
+  fireEvent.click(screen.getByRole("button", { name: "More workers" }));
+  await screen.findByRole("link", { name: "worker-6" });
+  fireEvent.click(screen.getByRole("link", { name: /coordinator-one/ }));
+  expect(route.textContent).toBe("/threads/coordinator-one");
+  expect(
+    screen
+      .getByRole("button", { name: "Collapse workers for coordinator-one" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Collapse workers for coordinator-one",
+    }),
+  );
+  expect(screen.queryByRole("link", { name: /worker-/ })).toBeNull();
+  expect(screen.getByRole("link", { name: /ordinary-running/ })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Recent 1" })).toBeTruthy();
+  expect(writes).toHaveLength(0);
+});
+
+it("groups only owners of active unarchived workers under Running and returns them to Recent after completion", async () => {
+  coordinators = ["idle-owner", "busy-owner", "archived-worker-owner"].map(
+    (id) => ({ ...thread(id), role: "coordinator", auto_followup: false }),
+  );
+  workerThreads = [
+    {
+      ...thread("idle-worker"),
+      role: "worker",
+      coordinator_thread_id: "idle-owner",
+    },
+  ];
+  activeThreads = [
+    ...["worker-one", "worker-two"].map((id) => ({
+      ...thread(id),
+      role: "worker" as const,
+      coordinator_thread_id: "busy-owner",
+      root_activity: { state: "running" },
+    })),
+    {
+      ...thread("archived-worker"),
+      role: "worker",
+      coordinator_thread_id: "archived-worker-owner",
+      root_activity: { state: "running" },
+      archived: true,
+    },
+  ];
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  const project = screen.getByRole("region", { name: "One" });
+  await within(project).findByRole("link", { name: /busy-owner/ });
+  const owner = within(project).getByRole("link", { name: /busy-owner/ });
+  expect(within(project).getAllByRole("link")[0]).toBe(owner);
+  expect(within(owner).queryByText("Running")).toBeNull();
+  const summary = within(owner)
+    .getByLabelText("2 workers active")
+    .closest("small")!;
+  expect(
+    screen.queryByRole("link", { name: /worker-one|worker-two/ }),
+  ).toBeNull();
+  expect(
+    activity.some((url) => url.searchParams.has("coordinator_thread_id")),
+  ).toBe(false);
+
+  // One worker finishing does not move an owner with another active worker.
+  activeThreads = activeThreads.slice(1);
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  expect(
+    within(project).getByRole("link", { name: /busy-owner/ }),
+  ).toBeTruthy();
+  expect(within(project).getAllByRole("link")[0]).toBe(owner);
+  expect(
+    (await within(owner).findByLabelText("1 worker active")).closest("small"),
+  ).toBe(summary);
+
+  activeThreads = [];
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await waitFor(() =>
+    expect(
+      within(project).queryByRole("heading", { name: /Running -/ }),
+    ).toBeNull(),
+  );
+  expect(within(project).getAllByRole("link")[0].textContent).toContain(
+    "idle-owner",
+  );
+  expect(within(project).getByRole("link", { name: /busy-owner/ })).toBe(owner);
+  expect(owner.contains(summary)).toBe(false);
+  expect(owner.querySelector("small")).toBeNull();
+  expect(writes).toHaveLength(0);
+});
+
+it("keeps an off-page owner in Running while its worker is active without loading the worker disclosure", async () => {
+  coordinators = [
+    { ...thread("off-page-owner"), role: "coordinator", archived: true },
+  ];
+  activeThreads = [
+    {
+      ...thread("off-page-worker"),
+      role: "worker",
+      coordinator_thread_id: "off-page-owner",
+      root_activity: { state: "running" },
+    },
+  ];
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  const project = screen.getByRole("region", { name: "One" });
+  await within(project).findByRole("link", { name: /off-page-owner/ });
+  expect(within(project).getAllByRole("link")[0].textContent).toContain(
+    "off-page-owner",
+  );
+  expect(
+    screen.getByRole("button", { name: "Restore off-page-owner" }),
+  ).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /off-page-worker/ })).toBeNull();
+  expect(
+    activity.some((url) => url.searchParams.has("coordinator_thread_id")),
+  ).toBe(false);
+});
+
+it("shows worker fetch failures without claiming empty and retries inside the disclosure", async () => {
+  sidekickEnabled = true;
+  coordinators = [
+    { ...thread("coordinator-one"), role: "coordinator", auto_followup: true },
+  ];
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Expand workers for coordinator-one",
+    }),
+  );
+  await screen.findByText("No workers yet");
+  failMore = true;
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await screen.findByText("Workers unavailable");
+  expect(screen.queryByText("No workers yet")).toBeNull();
+  failMore = false;
+  const workers = screen.getByLabelText("Workers for coordinator-one");
+  fireEvent.click(within(workers).getByRole("button", { name: "Retry" }));
+  await screen.findByText("No workers yet");
+});
+
+it("finds workers through ordinary global search without expanding the Coordinator", async () => {
+  coordinators = [
+    { ...thread("coordinator-one"), role: "coordinator", auto_followup: true },
+  ];
+  workerThreads = [
+    {
+      ...thread("search-worker"),
+      role: "worker",
+      coordinator_thread_id: "coordinator-one",
+    },
+  ];
+  mount();
+  if (!screen.queryByRole("searchbox"))
+    fireEvent.click(screen.getByRole("button", { name: "Search chats" }));
+  fireEvent.change(screen.getByRole("searchbox"), {
+    target: { value: "worker" },
+  });
+  await screen.findByRole("link", { name: "search-worker" });
+  expect(screen.getByText("One - Coordinator worker")).toBeTruthy();
+  const request = activity.find(
+    (url) => url.searchParams.get("query") === "worker",
+  )!;
+  expect(request.searchParams.has("coordinator_thread_id")).toBe(false);
+  expect(request.searchParams.get("independent_only")).toBe("false");
+});
+
+it("promotes the selected ordinary chat without replacing its identity or route", async () => {
+  mount("/threads/selected-old");
+  await screen.findByRole("link", { name: "selected-old" });
+  await userEvent.click(
+    screen.getByRole("button", { name: "Actions for selected-old" }),
+  );
+  await userEvent.click(
+    await screen.findByRole("menuitem", { name: "Make Coordinator" }),
+  );
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Make this chat a coordinator?",
+  });
+  expect(writes).toHaveLength(0);
+  await userEvent.click(
+    within(confirmation).getByRole("button", { name: "Make Coordinator" }),
+  );
+  await screen.findByRole("link", { name: /selected-old.*Coordinator/ });
+  expect(screen.getByLabelText("Current route").textContent).toBe(
+    "/threads/selected-old",
+  );
+  expect(writes).toHaveLength(1);
+  expect(writes[0].method).toBe("POST");
+  expect(new URL(writes[0].url).pathname).toBe(
+    "/api/threads/selected-old/coordinator",
+  );
+});
+
+it("renders multiple Coordinators with disjoint workers and independent follow-up even with Sidekick off", async () => {
+  coordinators = ["alpha", "beta"].map((id) => ({
+    ...thread(id),
+    role: "coordinator",
+    auto_followup: true,
+  }));
+  workerThreads = ["alpha", "beta"].map((id) => ({
+    ...thread(`${id}-worker`),
+    role: "worker",
+    coordinator_thread_id: id,
+  }));
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  for (const id of ["alpha", "beta"]) {
+    fireEvent.click(
+      await screen.findByRole("button", { name: `Expand workers for ${id}` }),
+    );
+    await within(screen.getByLabelText(`Workers for ${id}`)).findByRole(
+      "link",
+      { name: `${id}-worker` },
+    );
+  }
+  expect(
+    within(screen.getByLabelText("Workers for alpha")).queryByText(
+      "beta-worker",
+    ),
+  ).toBeNull();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Actions for alpha" }),
+  );
+  await userEvent.click(
+    await screen.findByRole("menuitem", { name: "Pause follow-ups" }),
+  );
+  await waitFor(() => expect(coordinators[0].auto_followup).toBe(false));
+  expect(coordinators[1].auto_followup).toBe(true);
+  expect(await writes[0].json()).toEqual({ auto_followup: false });
+  expect(screen.getByRole("link", { name: /alpha.*Coordinator/ })).toBeTruthy();
+});
+
+it("keeps an archived owner reachable for a visible worker outside the owner page", async () => {
+  coordinators = [
+    { ...thread("archived-owner"), role: "coordinator", archived: true },
+  ];
+  workerThreads = [
+    {
+      ...thread("visible-worker"),
+      role: "worker",
+      coordinator_thread_id: "archived-owner",
+    },
+  ];
+  mount("/threads/visible-worker");
+  await screen.findByRole("link", {
+    name: /archived-owner.*Coordinator.*Archived/,
+  });
+  expect(
+    screen.getByRole("button", { name: "Restore archived-owner" }),
+  ).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Expand workers for archived-owner" }),
+  );
+  await screen.findByRole("link", { name: "visible-worker" });
+  expect(screen.getByLabelText("Current route").textContent).toBe(
+    "/threads/visible-worker",
+  );
+});
+
+it("does not offer promotion to workers or running chats", async () => {
+  coordinators = [{ ...thread("owner"), role: "coordinator" }];
+  workerThreads = [
+    { ...thread("worker"), role: "worker", coordinator_thread_id: "owner" },
+  ];
+  activeThreads = [{ ...thread("busy"), root_activity: { state: "running" } }];
+  mount("/threads/worker");
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Expand workers for owner" }),
+  );
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Actions for worker" }),
+  );
+  expect(
+    screen.queryByRole("menuitem", { name: "Make Coordinator" }),
+  ).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(
+    screen.getByRole("button", { name: "Actions for busy" }),
+  );
+  expect(
+    (
+      await screen.findByRole("menuitem", { name: "Make Coordinator" })
+    ).getAttribute("aria-disabled"),
+  ).toBe("true");
+});
+
+it("reports failed follow-up changes without hiding or changing the Coordinator", async () => {
+  coordinators = [
+    { ...thread("owner"), role: "coordinator", auto_followup: true },
+  ];
+  failSave = true;
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Actions for owner" }),
+  );
+  await userEvent.click(
+    await screen.findByRole("menuitem", { name: "Pause follow-ups" }),
+  );
+  await screen.findByText("Coordinator update failed");
+  expect(coordinators[0].auto_followup).toBe(true);
+  expect(screen.getByRole("link", { name: /owner.*Coordinator/ })).toBeTruthy();
+});
+
+it("counts an unread Coordinator once and retains its anchor after fresh pagination", async () => {
+  coordinators = [{ ...thread("owner"), role: "coordinator" }];
+  const results = new ResultTracker(createTransport("test", () => {}));
+  vi.spyOn(results, "invalidate").mockImplementation(() => {});
+  const unread = {
+    ...coordinators[0],
+    completion: {
+      version: 1,
+      run_id: "run-done",
+      continuation_id: "a".repeat(64),
+      completed_at: "2026-09-23T00:00:00Z",
+    },
+  } as Schema<"ThreadSummary">;
+  results.observe({ ...unread, unread: true, read_state_version: 1 });
+  mount("/", false, results);
+  const group = await screen.findByRole("region", { name: "One" });
+  expect(within(group).getByLabelText("1 chat with new results")).toBeTruthy();
+  fireEvent.click(
+    within(group).getByRole("button", { name: /^One/, expanded: false }),
+  );
+  await within(group).findByRole("link", { name: /owner.*Coordinator/ });
+  expect(
+    within(group).getByRole("link", { name: /owner.*Coordinator/ }),
+  ).toBeTruthy();
+  expect(
+    within(group).getByRole("heading", { name: "New results - 1" }),
+  ).toBeTruthy();
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Show more chats in One",
+    }),
+  );
+  await screen.findByRole("link", { name: "Older one" });
+  expect(
+    within(group).getAllByRole("link", { name: /owner.*Coordinator/ }),
+  ).toHaveLength(1);
+  vi.restoreAllMocks();
+});
+
+it("keeps an expanded archived owner mounted while pagination discovers another owner", async () => {
+  coordinators = ["earlier", "older"].map((id) => ({
+    ...thread(id),
+    role: "coordinator",
+    archived: true,
+  }));
+  workerThreads = coordinators.map((owner) => ({
+    ...thread(`${owner.thread_id}-worker`),
+    role: "worker",
+    coordinator_thread_id: owner.thread_id,
+  }));
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  await screen.findByText("earlier");
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Show more chats in One",
+    }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Expand workers for earlier" }),
+  );
+  const worker = await screen.findByRole("link", { name: "earlier-worker" });
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Show more chats in One",
+    }),
+  );
+  await screen.findByRole("link", { name: /older.*Coordinator.*Archived/ });
+  expect(
+    screen
+      .getByRole("button", { name: "Collapse workers for earlier" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  expect(screen.getByRole("link", { name: "earlier-worker" })).toBe(worker);
+});
+
+it("keeps all project stars above ordinary recent rows across More and shared updates", async () => {
+  starredThreads = Array.from({ length: 7 }, (_, index) => ({
+    ...thread(`Reference ${index}`),
+    starred: true,
+    touched_at: `2025-12-${String(index + 1).padStart(2, "0")}T00:00:00Z`,
+  }));
+  starredThreads.push({
+    ...thread("Other project star", "project-two"),
+    starred: true,
+  });
+  activeThreads = [
+    {
+      ...thread("Running starred"),
+      starred: true,
+      root_activity: { state: "running" },
+    },
+  ];
+  mount("/", true);
+  const group = await screen.findByRole("region", { name: "One" });
+  fireEvent.click(
+    within(group).getByRole("button", { name: /^One/, expanded: false }),
+  );
+  await within(group).findByText("Reference 0");
+  const names = () =>
+    within(group)
+      .getAllByRole("link")
+      .map((item) => item.querySelector("strong")!.textContent);
+  expect(names()).toEqual([
+    "Running starred",
+    ...Array.from({ length: 5 }, (_, i) => `Reference ${6 - i}`),
+  ]);
+  fireEvent.click(
+    within(group).getByRole("button", {
+      name: "Show more chats in One",
+    }),
+  );
+  expect(activity).toHaveLength(1);
+  expect(names()).toEqual([
+    "Running starred",
+    ...Array.from({ length: 7 }, (_, i) => `Reference ${6 - i}`),
+    "Recent 1",
+    "Recent 2",
+    "Recent 3",
+    "Recent 4",
+    "Recent 5",
+  ]);
+  expect(activity[0].searchParams.get("include_starred")).toBe("true");
+  expect(within(group).queryByText("Other project star")).toBeNull();
+  await userEvent.click(
+    within(group).getByRole("button", {
+      name: "Show more chats in One",
+    }),
+  );
+  await within(group).findByText("Older two");
+  expect(within(group).getAllByText("Reference 0")).toHaveLength(1);
+  // Another browser changes the shared metadata. A summary hint refreshes the same list.
+  starredThreads[0].archived = true;
+  starredThreads[1].starred = false;
+  await act(async () => {
+    vi.mocked(watchSummary).mock.calls.at(-1)![1]({
+      kind: "thread",
+      thread_id: "Reference 0",
+      epoch: "test",
+      sequence: 1,
+    });
+  });
+  await waitFor(() =>
+    expect(within(group).queryByText("Reference 0")).toBeNull(),
+  );
+  expect(within(group).queryByText("Reference 1")).toBeNull();
+  expect(within(group).getByText("Older two")).toBeTruthy();
+});
+
+it("moves a starred row only after its save and restores ordinary recency without navigation", async () => {
+  starredThreads = [{ ...thread("Recent 3"), starred: true }];
+  mount();
+  const group = await screen.findByRole("region", { name: "One" });
+  fireEvent.click(
+    within(group).getByRole("button", { name: /^One/, expanded: false }),
+  );
+  const button = await within(group).findByRole("button", {
+    name: "Actions for Recent 3",
+  });
+  expect(
+    within(group).getByRole("img", { name: "Starred chat: Recent 3" }),
+  ).toBeTruthy();
+  expect(within(group).getAllByRole("link")[0].textContent).toContain(
+    "Recent 3",
+  );
+  await userEvent.click(button);
+  await userEvent.click(
+    await screen.findByRole("menuitem", { name: "Unstar chat" }),
+  );
+  await waitFor(() =>
+    expect(
+      within(group).queryByRole("img", {
+        name: "Starred chat: Recent 3",
+      }),
+    ).toBeNull(),
+  );
+  expect(within(group).getAllByRole("link")[0].textContent).toContain(
+    "Recent 1",
+  );
+  expect(within(group).getAllByText("Recent 3")).toHaveLength(1);
+  expect(screen.getByLabelText("Current route").textContent).toBe("/");
+});
+
+it("retains Coordinator summaries during delayed refresh and failed worker discovery without resetting expansion", async () => {
+  coordinators = [
+    {
+      ...thread("owner"),
+      role: "coordinator",
+      root_activity: { state: "running" },
+    },
+  ];
+  activeThreads = ["worker-one", "worker-two"].map((id) => ({
+    ...thread(id),
+    role: "worker",
+    coordinator_thread_id: "owner",
+    root_activity: { state: "running" },
+  }));
+  // Duplicate in history and a deliberately incomplete disclosure snapshot.
+  workerThreads = [activeThreads[0]];
+  unsentDrafts = [
+    {
+      thread_id: "owner",
+      draft_id: "draft-owner",
+      unsent_since: "2026-09-21T10:00:00Z",
+    },
+  ];
+  unsentThreads = coordinators;
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  const owner = await screen.findByRole("link", { name: /owner.*Running/ });
+  const summary = within(owner)
+    .getByLabelText("2 workers active")
+    .closest("small")!;
+  const spinner = within(owner).getByTitle("Running").querySelector("svg");
+  await within(owner).findByRole("img", { name: "Draft - Unsent input" });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Expand workers for owner" }),
+  );
+  await screen.findByRole("link", { name: /worker-one/ });
+  expect(summary.textContent).toBe("2 active");
+
+  let release!: () => void;
+  pauseActivity = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  failMore = true;
+  let refresh!: Promise<void>;
+  act(() => {
+    refresh = queryClient.invalidateQueries({ queryKey: ["threads"] });
+  });
+  await screen.findByText("Workers unavailable");
+  expect(
+    screen
+      .getByRole("button", { name: "Collapse workers for owner" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  expect(summary.textContent).toBe("2 active");
+  expect(within(owner).getByTitle("Running").querySelector("svg")).toBe(
+    spinner,
+  );
+  expect(screen.getByRole("link", { name: /owner.*Running/ })).toBe(owner);
+
+  coordinators[0].root_activity.state = "inactive";
+  activeThreads = activeThreads.slice(1);
+  workerThreads = [];
+  await act(async () => {
+    release();
+    await refresh;
+  });
+  await waitFor(() => expect(summary.textContent).toBe("1 active"));
+  expect(summary.querySelector("svg")).toBeNull();
+  expect(owner.contains(summary)).toBe(true);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Collapse workers for owner" }),
+  );
+  expect(summary.textContent).toBe("1 active");
+  expect(screen.getByRole("link", { name: /owner.*1 worker active/ })).toBe(
+    owner,
+  );
+});
+
+it("limits read history while retaining every active, unread and selected chat", async () => {
+  const results = new ResultTracker(createTransport("test", () => {}));
+  vi.spyOn(results, "invalidate").mockImplementation(() => {});
+  activeThreads = Array.from({ length: 7 }, (_, i) => ({
+    ...thread(`Active ${i}`),
+    root_activity: { state: "running" },
+  }));
+  for (let i = 0; i < 6; i++) {
+    const item = {
+      ...thread(`Unread ${i}`),
+      completion: {
+        version: 1,
+        run_id: `run-${i}`,
+        continuation_id: "a".repeat(64),
+        completed_at: "2026-09-16T00:00:00Z",
+      },
+    } as Schema<"ThreadSummary">;
+    results.observe({ ...item, unread: true, read_state_version: 1 });
+  }
+  mount("/threads/selected-old", false, results);
+  const group = await screen.findByRole("region", { name: "One" });
+  await within(group).findByRole("link", { name: /Active 6/ });
+  const selected = within(group).getByRole("link", { name: "selected-old" });
+  expect(within(group).getAllByRole("link")).toHaveLength(19);
+  expect(
+    within(group).getAllByRole("img", { name: "New result" }),
+  ).toHaveLength(6);
+  expect(within(group).getByRole("link", { name: "Recent 1" })).toBeTruthy();
+  expect(within(group).getByRole("link", { name: "selected-old" })).toBe(
+    selected,
+  );
+  expect(activity).toHaveLength(1);
+  fireEvent.click(
+    within(group).getByRole("button", {
+      name: "Show more chats in One",
+    }),
+  );
+  await within(group).findByRole("link", { name: "Older two" });
+  fireEvent.click(
+    within(group).getByRole("button", {
+      name: "Show fewer chats in One",
+    }),
+  );
+  expect(within(group).queryByRole("link", { name: "Older two" })).toBeNull();
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      within(group).getByRole("button", { name: "Show more chats in One" }),
+    ),
+  );
+  expect(within(group).getByRole("link", { name: "selected-old" })).toBe(
+    selected,
+  );
+  const requests = activity.length;
+  fireEvent.click(
+    within(group).getByRole("button", {
+      name: "Show more chats in One",
+    }),
+  );
+  expect(within(group).getByRole("link", { name: "Older two" })).toBeTruthy();
+  expect(activity).toHaveLength(requests);
+  expect(writes).toEqual([]);
+  vi.restoreAllMocks();
+});
+
+it("previews project paths on keyboard focus without loading collapsed history", async () => {
+  const user = userEvent.setup();
+  mount();
+  const project = await screen.findByRole("button", { name: "One" });
+  await user.keyboard("{Tab}");
+  act(() => project.focus());
+  const preview = await screen.findByRole("tooltip");
+  expect(within(preview).getByText("/one")).toBeTruthy();
+  expect(within(preview).queryByText(/chats/)).toBeNull();
+  expect(activity).toHaveLength(0);
+  await user.keyboard("{Escape}");
+  await user.click(project);
+  await screen.findByRole("link", { name: "Recent 5" });
+  await user.keyboard("{Tab}{Shift>}{Tab}{/Shift}");
+  const populated = await screen.findByRole("tooltip");
+  expect(within(populated).getByText("7 chats")).toBeTruthy();
+  expect(activity).toHaveLength(1);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  expect(document.activeElement).toBe(project);
+});
+
+it("keeps older history reachable when every loaded recent row becomes unread", async () => {
+  const results = new ResultTracker(createTransport("test", () => {}));
+  vi.spyOn(results, "invalidate").mockImplementation(() => {});
+  mount("/", false, results);
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  await screen.findByRole("link", { name: "Recent 5" });
+  await act(async () => {
+    for (let i = 1; i <= 5; i++) {
+      const item = {
+        ...thread(`Recent ${i}`),
+        completion: {
+          version: 1,
+          run_id: `run-${i}`,
+          continuation_id: "a".repeat(64),
+          completed_at: "2026-09-16T00:00:00Z",
+        },
+      } as Schema<"ThreadSummary">;
+      results.observe({ ...item, unread: true, read_state_version: 1 });
+    }
+  });
+  expect(screen.getByRole("heading", { name: "New results - 5" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: /Recent 5/ })).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show more chats in One" }),
+  );
+  await screen.findByRole("link", { name: "Older two" });
+  vi.restoreAllMocks();
+});
+
+it("keeps the owner of an unread worker above read history", async () => {
+  coordinators = [
+    { ...thread("worker-owner"), role: "coordinator", archived: true },
+  ];
+  const results = new ResultTracker(createTransport("test", () => {}));
+  vi.spyOn(results, "invalidate").mockImplementation(() => {});
+  const worker = {
+    ...thread("unread-worker"),
+    role: "worker",
+    coordinator_thread_id: "worker-owner",
+    completion: {
+      version: 1,
+      run_id: "run-done",
+      continuation_id: "a".repeat(64),
+      completed_at: "2026-09-16T00:00:00Z",
+    },
+  } as Schema<"ThreadSummary">;
+  results.observe({ ...worker, unread: true, read_state_version: 1 });
+  mount("/", false, results);
+  fireEvent.click(await screen.findByRole("button", { name: /^One/ }));
+  const owner = await screen.findByRole("link", {
+    name: /worker-owner.*Coordinator/,
+  });
+  expect(screen.getByRole("link", { name: /worker-owner.*Coordinator/ })).toBe(
+    owner,
+  );
+  expect(screen.getByRole("heading", { name: "New results - 1" })).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Expand workers for worker-owner" }),
+  );
+  await screen.findByRole("link", { name: /unread-worker.*New result/ });
+  expect(
+    screen.getByRole("button", { name: "Restore worker-owner" }),
+  ).toBeTruthy();
+  vi.restoreAllMocks();
+});
+
+it("forks from the thread menu, refreshes navigation and opens the new chat", async () => {
+  const fetchOriginal = vi.mocked(fetch).getMockImplementation()!;
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const forkRequests: Request[] = [];
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    if (new URL(request.url).pathname.endsWith("/fork")) {
+      forkRequests.push(request);
+      await pending;
+      return json({ ...thread("forked"), title: "Recent 1" });
+    }
+    return fetchOriginal(input, init);
+  });
+  mount("/threads/Recent%201");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "One" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Recent 1" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Fork chat" }));
+  await waitFor(() => expect(forkRequests).toHaveLength(1));
+  expect(forkRequests[0].method).toBe("POST");
+  expect(new URL(forkRequests[0].url).pathname).toBe(
+    "/api/threads/Recent%201/fork",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Recent 1" }),
+  );
+  expect(
+    (await screen.findByRole("menuitem", { name: "Fork chat" })).getAttribute(
+      "aria-disabled",
+    ),
+  ).toBe("true");
+  const before = activity.length;
+  await act(async () => {
+    finish();
+  });
+  await waitFor(() =>
+    expect(screen.getByLabelText("Current route").textContent).toBe(
+      "/threads/forked",
+    ),
+  );
+  await waitFor(() => expect(activity.length).toBeGreaterThan(before));
+});
+
+it("keeps the source open and displays a fork failure without retrying the mutation", async () => {
+  const fetchOriginal = vi.mocked(fetch).getMockImplementation()!;
+  let forks = 0;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    if (new URL(request.url).pathname.endsWith("/fork")) {
+      forks++;
+      return json(
+        {
+          error: {
+            message: "The original chat changed while copying.",
+          },
+        },
+        409,
+      );
+    }
+    return fetchOriginal(input, init);
+  });
+  mount("/threads/source");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "One" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Recent 1" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Fork chat" }));
+  expect(
+    await screen.findByText("The original chat changed while copying."),
+  ).toBeTruthy();
+  expect(screen.getByLabelText("Current route").textContent).toBe(
+    "/threads/source",
+  );
+  expect(forks).toBe(1);
+});
+
+it("keeps Fork unavailable in Coordinator and worker action menus", async () => {
+  coordinators = [
+    { ...thread("Lead"), role: "coordinator", auto_followup: true },
+  ];
+  workerThreads = [
+    { ...thread("Worker"), role: "worker", coordinator_thread_id: "Lead" },
+  ];
+  mount();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "One" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Lead" }),
+  );
+  await screen.findByRole("menuitem", { name: "New worker" });
+  expect(screen.queryByRole("menuitem", { name: "Fork chat" })).toBeNull();
+  await user.keyboard("{Escape}");
+  await user.click(
+    screen.getByRole("button", { name: "Expand workers for Lead" }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Worker" }),
+  );
+  await screen.findByRole("menuitem", { name: "Rename chat" });
+  expect(screen.queryByRole("menuitem", { name: "Fork chat" })).toBeNull();
+});
+
+it("orders chats locally without navigating or writing server metadata, and restores touch order on reset", async () => {
+  const mounted = mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  const link = await screen.findByRole("link", { name: "Recent 2" });
+  const titles = () =>
+    within(screen.getByRole("region", { name: "One" }))
+      .getAllByRole("link")
+      .map((node) => node.textContent);
+  const original = titles();
+  fireEvent.keyDown(link, { key: "ArrowUp", altKey: true });
+  expect(titles().indexOf("Recent 2")).toBe(original.indexOf("Recent 2") - 1);
+  expect(screen.getByLabelText("Current route").textContent).toBe("/");
+  expect(writes).toHaveLength(0);
+  mounted.unmount();
+  mount();
+  await screen.findByRole("link", { name: "Recent 2" });
+  expect(titles().indexOf("Recent 2")).toBe(original.indexOf("Recent 2") - 1);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Actions for One" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Reset chat order" }),
+  );
+  expect(titles()).toEqual(original);
+});
+
+it("version-checks cross-project drops and leaves the original chat in place on failure", async () => {
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  const requests: unknown[] = [];
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    if (
+      request.method === "PATCH" &&
+      new URL(request.url).pathname.endsWith("/configuration")
+    ) {
+      requests.push(await request.json());
+      return json(
+        { error: { message: "Chat changed. Try moving it again." } },
+        409,
+      );
+    }
+    return original(input, init);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "One" }));
+  const chat = await screen.findByRole("link", { name: "Recent 1" });
+  const target = screen.getByRole("button", { name: "Two" });
+  const scroller = document.querySelector<HTMLElement>(
+    "[data-project-scroll]",
+  )!;
+  scroller.setPointerCapture = vi.fn();
+  scroller.getBoundingClientRect = () =>
+    ({ left: 0, top: 0, right: 220, bottom: 800 }) as DOMRect;
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: () => target,
+  });
+  const pointer = (element: Element | Window, type: string, y: number) => {
+    const event = new MouseEvent(type, {
+      bubbles: true,
+      button: 0,
+      buttons: type === "pointerup" ? 0 : 1,
+      clientX: 20,
+      clientY: y,
+    });
+    Object.defineProperty(event, "pointerId", { value: 1 });
+    fireEvent(element, event);
+  };
+  pointer(chat, "pointerdown", 20);
+  pointer(window, "pointermove", 300);
+  pointer(window, "pointerup", 300);
+  expect(
+    await screen.findByText("Chat changed. Try moving it again."),
+  ).toBeTruthy();
+  expect(requests).toEqual([
+    { expected_version: 1, patch: { project_id: "project-two" } },
+  ]);
+  expect(
+    within(screen.getByRole("region", { name: "One" })).getByRole("link", {
+      name: "Recent 1",
+    }),
+  ).toBe(chat);
+  expect(screen.getByLabelText("Current route").textContent).toBe("/");
+});
+
+it("switches between project groups and recent chats, retains pages, and changes the plus action", async () => {
+  const user = userEvent.setup();
+  const view = mount();
+  await user.click(await screen.findByRole("button", { name: "One" }));
+  await screen.findByText("Recent 5");
+  await user.click(
+    screen.getByRole("button", { name: "Conversation display" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitemradio", { name: "Conversations" }),
+  );
+  const recent = await screen.findByRole("region", {
+    name: "Recent chats",
+  });
+  await within(recent).findByText("Newest chat");
+  expect(within(recent).queryByText("Two")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Add project" })).toBeNull();
+  expect(activity.at(-1)?.searchParams.get("include_active")).toBe("true");
+  expect(activity.at(-1)?.searchParams.get("include_starred")).toBe("false");
+  expect(activity.at(-1)?.searchParams.has("project_id")).toBe(false);
+  failMore = true;
+  await user.click(
+    within(recent).getByRole("button", {
+      name: "Show more recent chats",
+    }),
+  );
+  await within(recent).findByText("Recent list unavailable");
+  expect(within(recent).getByText("Newest chat")).toBeTruthy();
+  failMore = false;
+  await user.click(
+    within(recent).getByRole("button", {
+      name: "Show more recent chats",
+    }),
+  );
+  await within(recent).findByText("Older chat");
+  await user.click(screen.getByRole("button", { name: "New chat" }));
+  expect(screen.getByLabelText("Current route").textContent).toBe(
+    "/new?project=",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Conversation display" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitemradio", { name: "Projects" }),
+  );
+  expect(screen.getByText("Recent 5")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Add project" }));
+  expect(
+    await screen.findByRole("dialog", { name: "Add project" }),
+  ).toBeTruthy();
+  await user.keyboard("{Escape}");
+  await user.click(
+    screen.getByRole("button", { name: "Conversation display" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitemradio", { name: "Conversations" }),
+  );
+  expect(screen.getByRole("link", { name: /Older chat/ })).toBeTruthy();
+  view.unmount();
+  mount();
+  expect(
+    await screen.findByRole("region", { name: "Recent chats" }),
+  ).toBeTruthy();
+  expect(screen.getByRole("button", { name: "New chat" })).toBeTruthy();
+});
+
+it("keeps server recency order on refresh without promoting stars or running chats", async () => {
+  localStorage.setItem("a13n-harness-ui.navigation-view", "recent");
+  recentThreads[1].starred = true;
+  recentThreads[1].root_activity.state = "running";
+  mount();
+  await screen.findByText("Newest chat");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show more recent chats" }),
+  );
+  await screen.findByText("Older chat");
+  const list = screen.getByRole("region", { name: "Recent chats" });
+  expect(
+    within(list)
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href")),
+  ).toEqual(["/threads/Newest%20chat", "/threads/Older%20chat"]);
+  recentThreads.reverse();
+  recentThreads[0].touched_at = "2026-10-30T03:00:00Z";
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await waitFor(() =>
+    expect(
+      within(list)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href")),
+    ).toEqual(["/threads/Older%20chat", "/threads/Newest%20chat"]),
+  );
+});
+
+it("retains an off-page selected worker under its Coordinator in Recent", async () => {
+  localStorage.setItem("a13n-harness-ui.navigation-view", "recent");
+  coordinators = [{ ...thread("older-coordinator"), role: "coordinator" }];
+  workerThreads = [
+    {
+      ...thread("selected-worker"),
+      role: "worker",
+      coordinator_thread_id: "older-coordinator",
+    },
+  ];
+  mount("/threads/selected-worker");
+  const recent = await screen.findByRole("region", {
+    name: "Recent chats",
+  });
+  await within(recent).findByRole("link", { name: /older-coordinator/ });
+  expect(
+    within(recent).queryByRole("link", { name: /selected-worker/ }),
+  ).toBeNull();
+  fireEvent.click(within(recent).getByRole("button", { name: /workers/i }));
+  expect(
+    await within(recent).findByRole("link", { name: /selected-worker/ }),
+  ).toBeTruthy();
+});
+
+it("shows active worker counts in Recent without changing chronological order or fetching disclosures", async () => {
+  localStorage.setItem("a13n-harness-ui.navigation-view", "recent");
+  coordinators = [
+    {
+      ...thread("busy-owner"),
+      role: "coordinator",
+      touched_at: "2026-10-30T00:00:00Z",
+    },
+  ];
+  recentThreads.push(coordinators[0]);
+  activeThreads = ["worker-one", "worker-two"].map((id) => ({
+    ...thread(id),
+    role: "worker",
+    coordinator_thread_id: "busy-owner",
+    root_activity: { state: "running" },
+  }));
+  activeThreads.push({
+    ...thread("archived-worker"),
+    role: "worker",
+    coordinator_thread_id: "busy-owner",
+    root_activity: { state: "running" },
+    archived: true,
+  });
+  mount();
+  const recent = await screen.findByRole("region", {
+    name: "Recent chats",
+  });
+  const owner = await within(recent).findByRole("link", { name: /busy-owner/ });
+  expect(within(owner).getByLabelText("2 workers active")).toBeTruthy();
+  expect(within(recent).getAllByRole("link")[0].textContent).toBe(
+    "Newest chat",
+  );
+  expect(
+    within(recent).queryByRole("link", { name: /worker-one|worker-two/ }),
+  ).toBeNull();
+  expect(
+    activity.some((url) => url.searchParams.has("coordinator_thread_id")),
+  ).toBe(false);
+  // Keep the old owner's history page loaded so it remains after its workers stop.
+  fireEvent.click(
+    within(recent).getByRole("button", {
+      name: "Show more recent chats",
+    }),
+  );
+  await within(recent).findByRole("link", { name: "Older chat" });
+  fireEvent.click(
+    within(recent).getByRole("button", {
+      name: "Show more recent chats",
+    }),
+  );
+  await waitFor(() =>
+    expect(
+      within(recent).queryByRole("button", {
+        name: "Show more recent chats",
+      }),
+    ).toBeNull(),
+  );
+  activeThreads = activeThreads.slice(1);
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await within(owner).findByLabelText("1 worker active");
+  activeThreads = [];
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await waitFor(() =>
+    expect(within(owner).queryByLabelText(/worker.*active/)).toBeNull(),
+  );
+  expect(within(recent).getAllByRole("link")[0].textContent).toBe(
+    "Newest chat",
+  );
+});
+
+it("keeps an archived Coordinator reachable for an unselected active worker in Recent", async () => {
+  localStorage.setItem("a13n-harness-ui.navigation-view", "recent");
+  coordinators = [
+    { ...thread("archived-owner"), role: "coordinator", archived: true },
+  ];
+  const worker = {
+    ...thread("active-worker"),
+    role: "worker" as const,
+    coordinator_thread_id: "archived-owner",
+    root_activity: { state: "running" },
+  };
+  activeThreads = [worker];
+  workerThreads = [worker];
+  mount();
+  const recent = await screen.findByRole("region", {
+    name: "Recent chats",
+  });
+  await within(recent).findByRole("link", { name: /archived-owner/ });
+  expect(
+    within(recent).getByRole("button", { name: "Restore archived-owner" }),
+  ).toBeTruthy();
+  expect(
+    within(recent).queryByRole("link", { name: /active-worker/ }),
+  ).toBeNull();
+  fireEvent.click(
+    within(recent).getByRole("button", {
+      name: "Expand workers for archived-owner",
+    }),
+  );
+  const workers = await within(recent).findByLabelText(
+    "Workers for archived-owner",
+  );
+  expect(
+    await within(workers).findByRole("link", { name: /active-worker/ }),
+  ).toBeTruthy();
+  expect(within(workers).getAllByRole("link")).toHaveLength(1);
+});
+
+it("keeps the archived owner of an off-page unread worker reachable in Recent", async () => {
+  localStorage.setItem("a13n-harness-ui.navigation-view", "recent");
+  coordinators = [
+    { ...thread("unread-owner"), role: "coordinator", archived: true },
+  ];
+  const results = new ResultTracker(createTransport("test", () => {}));
+  vi.spyOn(results, "invalidate").mockImplementation(() => {});
+  const worker = {
+    ...thread("unread-worker"),
+    role: "worker",
+    coordinator_thread_id: "unread-owner",
+    completion: {
+      version: 1,
+      run_id: "run-done",
+      continuation_id: "a".repeat(64),
+      completed_at: "2026-10-30T00:00:00Z",
+    },
+  } as Schema<"ThreadSummary">;
+  results.observe({ ...worker, unread: true, read_state_version: 1 });
+  mount("/", false, results);
+  const recent = await screen.findByRole("region", {
+    name: "Recent chats",
+  });
+  await within(recent).findByRole("link", { name: /unread-owner/ });
+  expect(
+    within(recent).getByRole("button", { name: "Restore unread-owner" }),
+  ).toBeTruthy();
+  fireEvent.click(
+    within(recent).getByRole("button", {
+      name: "Expand workers for unread-owner",
+    }),
+  );
+  const workers = await within(recent).findByLabelText(
+    "Workers for unread-owner",
+  );
+  const row = await within(workers).findByRole("link", {
+    name: /unread-worker/,
+  });
+  expect(within(row).getByRole("img", { name: "New result" })).toBeTruthy();
+  vi.restoreAllMocks();
+});

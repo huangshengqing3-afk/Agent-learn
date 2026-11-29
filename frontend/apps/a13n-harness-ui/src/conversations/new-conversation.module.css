@@ -1,0 +1,169 @@
+.page {
+  container-type: size;
+  container-name: new-conversation conversation-page;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 8vh;
+}
+.inputArea > .welcome {
+  margin: 0 0 8px;
+  text-align: center;
+  font-size: calc(var(--a13n-text-body) * 20 / 14);
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+}
+.inputArea {
+  --composer-inset: 4px;
+  flex-shrink: 0;
+  width: min(100%, 800px);
+  margin: 0 auto;
+}
+.inputArea > section {
+  width: 100%;
+}
+.context {
+  display: flex;
+  justify-content: center;
+  border: 0;
+  margin: 0 0 12px;
+  padding: 0;
+  min-width: 0;
+}
+.location {
+  display: flex;
+  align-items: center;
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+}
+.location > svg {
+  position: absolute;
+  z-index: 1;
+  left: 10px;
+  width: 16px;
+  height: 16px;
+  color: var(--a13n-secondary);
+  pointer-events: none;
+}
+.location > button {
+  max-width: min(480px, 100%);
+  width: max-content;
+  min-width: 0;
+  height: 32px;
+  padding-inline: 32px 12px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-body);
+}
+@container new-conversation (max-height: 320px) {
+  .inputArea > .welcome {
+    display: none;
+  }
+  .inputArea {
+    margin-top: auto;
+  }
+}
+.mode {
+  display: inline-flex;
+  min-width: 0;
+  max-width: min(280px, 100%);
+}
+.mode > button {
+  min-width: 0;
+  height: 32px;
+  padding-inline: 8px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-body);
+  font-weight: 400;
+  box-shadow: none;
+}
+.mode[data-full-control="true"] > button {
+  color: var(--warning-foreground);
+}
+.mode > button:hover {
+  background: var(--a13n-hover);
+}
+.projectNotice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  width: min(var(--harness-reading-width), 100% - 84px);
+  margin: 0 auto 12px;
+  padding: 12px 12px;
+  border-radius: 12px;
+  background: var(--a13n-surface);
+  font-size: var(--a13n-text-body);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.projectNotice strong {
+  font-weight: 500;
+}
+.projectNotice p {
+  margin: 4px 0 0;
+  color: var(--a13n-secondary);
+}
+.projectNotice a {
+  font-weight: 500;
+}
+.projectNotice a:hover {
+  text-decoration: underline;
+}
+.recoveryStatus {
+  width: min(var(--harness-reading-width), 100% - 84px);
+  margin: 0 auto 12px;
+  padding-inline: 12px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-body);
+}
+.setup {
+  display: inline-block;
+  margin: 12px 8px;
+  font-size: var(--a13n-text-body);
+}
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+@media (max-width: 600px) {
+  .page {
+    justify-content: flex-start;
+    padding: 12vh 0 0;
+  }
+  .inputArea > .welcome {
+    font-size: calc(var(--a13n-text-body) * 20 / 14);
+  }
+  .context {
+    gap: 8px;
+  }
+  .location {
+    max-width: 100%;
+  }
+}
+
+.location > button:hover {
+  background: var(--a13n-hover);
+}
+
+.choicePopup {
+  min-width: min(300px, calc(100vw - 32px));
+}
+
+@container new-conversation (max-width: 600px) {
+  .context,
+  .projectNotice,
+  .recoveryStatus {
+    width: 100%;
+  }
+}

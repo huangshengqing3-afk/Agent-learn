@@ -1,0 +1,581 @@
+/* Shell menus ----------------------------------------------------------- */
+.menuName {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 8px 10px;
+}
+.accountCopy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.accountCopy strong {
+  overflow: hidden;
+  font-size: var(--a13n-text-sm);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.accountCopy small {
+  overflow: hidden;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.themeOptions {
+  display: flex;
+  gap: 2px;
+  margin: 0 8px 8px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--a13n-surface);
+}
+.themeOption {
+  display: flex;
+  flex: 1 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  outline: none;
+}
+.themeOption[data-state="checked"] {
+  background: var(--a13n-elevated);
+  color: var(--a13n-text);
+  box-shadow: var(--a13n-shadow-subtle);
+}
+.themeOption[data-highlighted] {
+  color: var(--a13n-text);
+}
+.themeOption:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .themeOption {
+    min-height: 40px;
+  }
+}
+
+.spaceHeader,
+.libraryBody,
+.spaceFooter {
+  background: var(--studio-sidebar, #efeff0);
+  color: var(--a13n-text);
+}
+:global(.dark) :is(.spaceHeader, .libraryBody, .spaceFooter) {
+  --studio-sidebar: #222224;
+}
+.spaceHeader {
+  padding: 6px 8px 12px;
+}
+.spaceTrigger,
+.accountTrigger,
+.railButton,
+.primaryRow,
+.folderTrigger,
+.smallAction,
+.children a {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  text-decoration: none;
+  text-align: start;
+  cursor: pointer;
+}
+.spaceTrigger {
+  height: 36px;
+  padding: 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+  gap: 9px;
+}
+.spaceTrigger > svg:last-child {
+  margin-left: auto;
+  width: 14px;
+  color: var(--a13n-secondary);
+}
+.spaceFooter {
+  flex-direction: row;
+  align-items: center;
+  padding: 8px 9px;
+  gap: 2px;
+}
+.spaceFooter:has(.railButton) {
+  flex-direction: column;
+}
+.accountTrigger {
+  height: 38px;
+  padding: 3px 5px;
+  font-size: 14px;
+}
+.railButton {
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin: auto;
+}
+.libraryBody {
+  gap: 0;
+  overflow: hidden;
+}
+.primaryNav {
+  padding: 0 10px;
+  display: grid;
+  gap: 2px;
+}
+.primaryRow,
+.folderTrigger,
+.children a {
+  height: 32px;
+  padding: 0 9px;
+  font-size: 13px;
+  color: var(--a13n-secondary);
+  font-weight: 500;
+  color: color-mix(
+    in srgb,
+    var(--a13n-text) 72%,
+    var(--studio-sidebar, #efeff0)
+  );
+}
+.primaryRow {
+  gap: 9px;
+}
+.primaryRow:has(:global(.sr-only)) {
+  justify-content: center;
+}
+.primaryRow[aria-current="page"],
+.children a[aria-current="page"] {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  color: var(--a13n-text);
+}
+:is(
+  .primaryRow,
+  .folderTrigger,
+  .spaceTrigger,
+  .accountTrigger,
+  .smallAction,
+  .children a,
+  .railButton
+):hover {
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+:is(
+  .primaryRow,
+  .folderTrigger,
+  .spaceTrigger,
+  .accountTrigger,
+  .smallAction,
+  .children a,
+  .tabs button,
+  .railButton
+):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+.library {
+  --library-slide: 200ms cubic-bezier(0.33, 0, 0.2, 1);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  margin: 14px 10px 0;
+  padding-top: 11px;
+  border-top: 1px solid var(--a13n-border-soft);
+}
+.libraryBar {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 0 4px;
+  margin-bottom: 5px;
+}
+.tabs {
+  --tab-gap: 12px;
+  --line-inset: 2px;
+  --other-tab: calc(50% + var(--tab-gap) / 2 + var(--line-inset));
+  --line-lead: cubic-bezier(0.22, 0.72, 0.35, 1);
+  --line-tail: cubic-bezier(0.42, 0.08, 0.4, 1);
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  margin-right: auto;
+  gap: var(--tab-gap);
+}
+.tabs button {
+  position: relative;
+  padding: 4px 1px 6px;
+  cursor: pointer;
+  border: 0;
+  background: none;
+  color: var(--a13n-secondary);
+  font-size: 13px;
+}
+.tabs button[data-state="active"] {
+  color: var(--a13n-text);
+}
+.tabs::after {
+  content: "";
+  position: absolute;
+  bottom: 1px;
+  inset-inline-start: var(--line-inset);
+  inset-inline-end: var(--other-tab);
+  height: 1px;
+  pointer-events: none;
+  transition:
+    inset-inline-start 200ms var(--line-lead),
+    inset-inline-end 200ms var(--line-tail);
+  background: currentColor;
+  border-radius: 4px;
+}
+.tabs[data-tab="team"]::after {
+  inset-inline-start: var(--other-tab);
+  inset-inline-end: var(--line-inset);
+  transition-timing-function: var(--line-tail), var(--line-lead);
+}
+.smallAction {
+  width: 26px;
+  height: 28px;
+  flex: none;
+  justify-content: center;
+  color: var(--a13n-secondary);
+}
+.smallAction svg,
+.folderTrigger svg,
+.children svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.panelWindow {
+  contain: layout paint;
+  flex: 1;
+  min-height: 0;
+  overflow: clip;
+}
+.panelTrack {
+  display: flex;
+  height: 100%;
+  transition: transform var(--library-slide);
+}
+.panelTrack[data-tab="team"] {
+  transform: translateX(-100%);
+}
+.folderList {
+  flex: 0 0 100%;
+  min-width: 0;
+  overflow: auto;
+  min-height: 0;
+  padding: 0 0 16px;
+}
+.folderSlide {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--library-slide);
+}
+.folderSlide[data-open="true"] {
+  grid-template-rows: 1fr;
+}
+/* Animate the measured content height when intrinsic-size transitions are available. */
+@supports (interpolate-size: allow-keywords) {
+  .folderSlide {
+    display: flow-root;
+    overflow: clip;
+    interpolate-size: allow-keywords;
+    height: 0;
+    transition: height var(--library-slide);
+  }
+  .folderSlide[data-open="true"] {
+    height: auto;
+  }
+}
+.folderClip {
+  min-height: 0;
+  overflow: hidden;
+}
+.folderTrigger {
+  gap: 6px;
+}
+.folderList p,
+.children small {
+  color: var(--a13n-secondary);
+  font-size: 13px;
+  padding: 9px;
+}
+.children {
+  margin: 2px 0 5px 16px;
+  padding-left: 6px;
+  border-inline-start: 1px solid var(--a13n-border);
+}
+.children a {
+  gap: 6px;
+}
+.folderRow,
+.canvasRow {
+  position: relative;
+}
+.folderRow:has(.canvasMore) .folderTrigger,
+.canvasRow:has(.canvasMore) a {
+  padding-inline-end: 32px;
+}
+.canvasMore {
+  position: absolute;
+  inset-inline-end: 3px;
+  top: 3px;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--a13n-secondary);
+  cursor: pointer;
+  opacity: 0;
+}
+.folderRow .canvasMore {
+  opacity: 0.62;
+}
+.folderRow:hover .canvasMore,
+.folderRow:focus-within .canvasMore,
+.canvasRow:hover .canvasMore,
+.canvasRow:focus-within .canvasMore,
+.canvasMore[data-state="open"] {
+  opacity: 1;
+}
+.canvasMore:hover,
+.canvasMore[data-state="open"] {
+  background: var(--a13n-hover);
+}
+@media (hover: none) {
+  .canvasMore {
+    opacity: 1;
+  }
+}
+.deleteItem {
+  color: var(--a13n-danger, #c43131);
+}
+.children a > svg {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  border-radius: 4px;
+  padding: 2px;
+  width: 20px;
+  height: 20px;
+}
+.children .thread,
+.children small {
+  display: flex;
+  align-items: center;
+  margin: 3px 0 3px 16px;
+  padding-left: 13px;
+  border-left: 1px solid var(--a13n-border);
+  border-radius: 0;
+}
+.rowText,
+.children a span,
+.folderTrigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folderList[data-grid="true"] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+  gap: 4px;
+}
+.folderList[data-grid="true"] .folder {
+  min-width: 0;
+}
+.folderList[data-grid="true"] .folder:has([data-state="open"]) {
+  grid-column: 1/-1;
+}
+.folderList[data-grid="true"] .folderTrigger {
+  height: auto;
+  min-height: 55px;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.folderList[data-grid="true"] .folderTrigger span {
+  max-width: 100%;
+}
+.popup {
+  font-family: "Sidebar Inter", var(--console-font-system);
+  background: var(--a13n-elevated);
+  color: var(--a13n-text);
+  border: 1px solid var(--a13n-border);
+  border-radius: 12px;
+  box-shadow: 0 8px 32px #1717171c;
+}
+.popup {
+  z-index: 110;
+  min-width: 222px;
+  max-width: min(340px, 90vw);
+  max-height: var(--radix-dropdown-menu-content-available-height);
+  overflow: auto;
+  padding: 5px;
+  font-size: 13px;
+}
+.popup.rowMenu {
+  min-width: 158px;
+  border-radius: 12px;
+}
+.popup [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 6px;
+  padding: 7px 9px;
+  cursor: pointer;
+  outline: 0;
+}
+.popup [role="menuitem"][data-highlighted] {
+  background: var(--a13n-hover);
+}
+.popup [role="menuitem"] > svg {
+  width: 16px;
+  height: 16px;
+}
+.popup [role="separator"] {
+  height: 1px;
+  background: var(--a13n-border);
+  margin: 4px;
+}
+.primaryNav > a:first-child {
+  margin-bottom: 5px;
+  background: var(--a13n-elevated);
+  color: var(--a13n-text);
+  box-shadow:
+    0 1px 3px #00000012,
+    inset 0 0 0 1px var(--a13n-border-soft);
+}
+.primaryNav > a:first-child:hover {
+  background: color-mix(in srgb, var(--a13n-elevated) 96%, var(--a13n-text));
+}
+.pagePane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  height: 100dvh;
+  background: var(--background);
+}
+.chromeBar {
+  display: none;
+}
+@media (min-width: 768px) {
+  .frame {
+    --studio-sidebar: #efeff0;
+    --shell-motion: 200ms cubic-bezier(0.2, 0.75, 0.25, 1);
+    --nav-width: 232px;
+    position: relative;
+    height: 100dvh;
+    padding: 6px 6px 6px 0;
+    background: var(--studio-sidebar);
+  }
+  :global(.dark) .frame {
+    --studio-sidebar: #222224;
+  }
+  .frame:has(.chromeBar[data-instant="true"]) {
+    --shell-motion: 0s;
+  }
+  .chromeBar {
+    position: absolute;
+    inset: 0 auto auto 0;
+    z-index: 12;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: var(--nav-width);
+    height: 44px;
+    padding: 0 10px;
+    font-family: "Sidebar Inter", var(--console-font-system);
+  }
+  .chromeBar .spaceTrigger {
+    height: 30px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .frame [data-slot="sidebar-gap"] {
+    width: var(--nav-width);
+    transition: width var(--shell-motion);
+  }
+  .frame [data-slot="sidebar-container"] {
+    top: 44px;
+    bottom: 0;
+    height: auto;
+    width: var(--nav-width);
+    transition: transform var(--shell-motion);
+  }
+  .frame [data-slot="sidebar-inner"] {
+    background: var(--studio-sidebar);
+  }
+  .frame[data-collapsed="true"] [data-slot="sidebar-gap"] {
+    width: 6px;
+  }
+  .frame[data-collapsed="true"] [data-slot="sidebar-container"] {
+    transform: translateX(-100%);
+  }
+  .pagePane {
+    position: relative;
+    z-index: 11;
+    height: auto;
+    min-height: 0;
+    overflow: clip;
+    box-shadow:
+      0 0 0 1px var(--a13n-border-soft),
+      0 1px 3px #00000009;
+    transition: margin-top var(--shell-motion);
+  }
+  .pagePane > main {
+    overflow: auto;
+  }
+  /* The browser paints named snapshots outside the pane's overflow clip. */
+  :root:has(.frame)::view-transition-group(project-surface) {
+    overflow: clip;
+  }
+  .pagePane,
+  :root:has(.frame)::view-transition-group(project-surface) {
+    border-radius: 12px 14px 14px 12px;
+  }
+  .frame[data-collapsed="true"] .pagePane {
+    margin-top: 36px;
+  }
+  .frame[data-collapsed="true"] .pagePane,
+  :root:has(.frame[data-collapsed="true"])::view-transition-group(project-surface) {
+    border-radius: 14px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tabs::after,
+  .panelTrack,
+  .folderSlide {
+    transition: none;
+  }
+  .frame,
+  .frame:has(.chromeBar) {
+    --shell-motion: 0s;
+  }
+}

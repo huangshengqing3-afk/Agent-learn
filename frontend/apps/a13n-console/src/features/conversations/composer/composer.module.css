@@ -1,0 +1,321 @@
+/* The dock scrolls tall content: keep the boundary and focus ring inside it. */
+.composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--a13n-border);
+  border-radius: 16px;
+  background: var(--a13n-elevated);
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+.composer:focus-within {
+  border-color: var(--a13n-focus);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--a13n-focus) 45%, transparent);
+}
+/* The fieldset carries the disabled state, never the layout: the send button
+   stays reachable so an active run can always be stopped. */
+.fields {
+  display: contents;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.messageInput {
+  grid-column: 1 / -1;
+  display: block;
+  width: 100%;
+}
+.messageInput textarea {
+  display: block;
+  min-height: 34px;
+  max-height: 240px;
+  padding: 6px 0;
+  border: 0;
+  scrollbar-gutter: auto;
+  resize: none;
+  background: transparent;
+  color: inherit;
+  font-size: var(--a13n-text-md);
+  line-height: 1.6;
+}
+.messageInput textarea::placeholder {
+  color: var(--a13n-muted);
+}
+.attachments {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 2px;
+}
+.tools {
+  grid-column: 1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  margin-left: -4px;
+}
+.send {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+.hint {
+  color: var(--a13n-muted);
+  font-size: var(--a13n-text-2xs);
+  white-space: nowrap;
+}
+.sendButton {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+}
+.composer > [role="alert"] {
+  grid-column: 1 / -1;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--a13n-surface);
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.chip:hover {
+  background: var(--a13n-hover);
+  color: var(--a13n-text);
+}
+/* A chip inside the disabled fieldset reads like a disabled button. */
+.chip:disabled,
+fieldset:disabled .chip {
+  cursor: default;
+  opacity: 0.64;
+  pointer-events: none;
+}
+.chip:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: 2px;
+}
+.chipLabel {
+  flex: none;
+}
+.chipValue {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--a13n-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Dialogs ---------------------------------------------------------------- */
+.attach {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.segments {
+  justify-self: start;
+}
+.attachRow {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.optionGlyph {
+  flex: none;
+  color: var(--a13n-muted);
+}
+@media (max-width: 720px) {
+  .hint {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer,
+  .chip {
+    transition: none;
+  }
+}
+
+.modifiedDot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--a13n-text);
+}
+.settingsPanel {
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+}
+.instructionsRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.instructionsLabel {
+  display: grid;
+  gap: 5px;
+  cursor: pointer;
+}
+.settingsHint {
+  color: var(--a13n-muted);
+  font-size: var(--a13n-text-xs);
+  font-weight: 400;
+  line-height: 1.5;
+  margin: 0;
+}
+.settingsDisclosures {
+  display: grid;
+  gap: 4px;
+}
+.settingsFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+.settingsActions {
+  display: flex;
+  gap: 8px;
+}
+@media (max-width: 480px) {
+  .settingsFooter {
+    gap: 6px;
+  }
+  .settingsFooter button {
+    padding-inline: 10px;
+    font-size: var(--a13n-text-xs);
+  }
+}
+
+/* Like Agent details, the heading sits outside the outlined collection.
+   Each field has one inset; nested disclosures do not stack more frames. */
+.settingsGroup
+  > [data-slot="disclosure-surface"]
+  > [data-slot="collapsible-panel"]
+  > div {
+  gap: 0;
+  padding: 0;
+  margin-top: 6px;
+  margin-bottom: 8px;
+  border: 1px solid var(--a13n-border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.settingsGroup
+  > [data-slot="disclosure-surface"]
+  > [data-slot="collapsible-panel"]
+  > div
+  > *,
+.settingsGroup [data-slot="execution-fields"] > * {
+  padding: 14px;
+}
+.settingsGroup
+  > [data-slot="disclosure-surface"]
+  > [data-slot="collapsible-panel"]
+  > div
+  > *
+  + *,
+.settingsGroup [data-slot="execution-fields"] > * + * {
+  border-top: 1px solid var(--a13n-border);
+}
+.settingsGroup
+  > [data-slot="disclosure-surface"]
+  > [data-slot="collapsible-panel"]
+  > div
+  > [data-slot="execution-fields"] {
+  padding: 0;
+  gap: 0;
+}
+.settingsPanel
+  :is(
+    [data-slot="label"],
+    [data-slot="field-label"],
+    [data-slot="button"],
+    [data-slot="input-control"],
+    [data-slot="textarea-control"],
+    [data-slot="select-trigger"],
+    [data-slot="select-button"],
+    legend
+  ) {
+  font-size: var(--a13n-text-sm);
+}
+.settingsPanel [data-slot="field-description"] {
+  font-size: var(--a13n-text-xs);
+  line-height: 1.5;
+}
+
+.memoryPopup {
+  width: min(400px, calc(100vw - 24px));
+}
+.memoryHeader [data-slot="popover-title"] {
+  font-size: var(--a13n-text-lg);
+  font-weight: 500;
+  line-height: 1.4;
+}
+.memoryModes {
+  width: 100%;
+}
+.memoryModes > button {
+  flex: 1;
+}
+.memoryDescription {
+  margin: 0;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  line-height: 1.5;
+}
+.memoryFooter {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.composer[data-presentation="draft"] {
+  align-self: stretch;
+  padding: 14px 14px 12px;
+  border-radius: 14px;
+  grid-template-rows: 1fr auto;
+  align-items: start;
+}
+.composer[data-presentation="draft"]:focus-within {
+  border-color: var(--a13n-secondary);
+  box-shadow: none;
+}
+.composer[data-presentation="draft"] .messageInput textarea {
+  min-height: 80px;
+  padding: 4px 2px;
+}
+.composer[data-presentation="draft"] .tools {
+  align-self: end;
+}
+.composer[data-presentation="draft"] .send {
+  align-self: end;
+}
+.composer[data-presentation="draft"] .hint {
+  display: none;
+}
+.continueButton {
+  white-space: nowrap;
+}

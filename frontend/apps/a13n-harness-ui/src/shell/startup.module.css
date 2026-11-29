@@ -1,0 +1,54 @@
+/* Geometry comes from the Workbench sidebar; this file only adds the
+   skeleton rows and the centered connection state. */
+.rows {
+  display: grid;
+  gap: 4px;
+}
+.row {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 8px;
+}
+.bar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--a13n-selected);
+}
+.content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  color: var(--a13n-text);
+}
+.status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 420px;
+  margin: auto;
+  padding: 24px;
+  text-align: center;
+  text-wrap: balance;
+}
+.status h1 {
+  margin: 0;
+  font-size: var(--a13n-text-lg);
+  font-weight: 500;
+  line-height: 22px;
+}
+.status p {
+  margin: 0;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-body);
+  line-height: 20px;
+}
+.status button {
+  margin-top: 8px;
+}
+@media (max-width: 760px) {
+  .sidebar {
+    display: none;
+  }
+}

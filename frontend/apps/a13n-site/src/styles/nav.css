@@ -1,0 +1,125 @@
+.nav {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 50;
+  height: 60px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--pad);
+}
+.nav::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(251, 251, 253, 0.8);
+  backdrop-filter: blur(18px) saturate(1.5);
+  -webkit-backdrop-filter: blur(18px) saturate(1.5);
+  box-shadow: 0 1px 0 var(--rule);
+  opacity: 0;
+}
+.nav.solid::before {
+  opacity: 1;
+}
+/* over the night the bar turns dark with it */
+.nav.dark::before {
+  background: rgba(9, 9, 10, 0.72);
+  box-shadow: 0 1px 0 var(--night-rule);
+}
+.nav.dark .brand-word,
+.nav.dark .nav-links a:hover {
+  color: var(--night-ink);
+}
+.nav.dark .nav-links a {
+  color: #8d8d97;
+}
+.nav::before,
+.brand-word {
+  transition:
+    opacity 0.3s,
+    color 0.3s,
+    background-color 0.3s,
+    box-shadow 0.3s;
+}
+/* the brand comes in once the bar fills */
+.brand {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+  transition:
+    opacity 0.3s,
+    transform 0.5s var(--out);
+}
+.nav.solid .brand {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+.brand-word {
+  font: 700 22px/1 var(--display);
+  letter-spacing: -0.065em;
+  transform: translateY(-1px);
+}
+.nav-links {
+  position: relative;
+  display: flex;
+  gap: 28px;
+}
+.nav-links a {
+  display: flex;
+  align-items: center;
+  font: 500 14px/1 var(--text);
+  color: var(--muted);
+  transition: color 0.2s;
+}
+.nav-links a:hover,
+.nav-links a[aria-current] {
+  color: var(--ink);
+}
+
+/* the GitHub link carries the star count; it clips while it makes room */
+.stars {
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  transition: color 0.2s;
+}
+.stars > * {
+  flex: none;
+}
+/* a hover turns the star one point on, as the mark turns beside the brand */
+.star {
+  width: 10px;
+  height: 10px;
+  margin: 0 3px 0 8px;
+  fill: currentColor;
+  rotate: var(--r, 0deg);
+  transition:
+    rotate 0.96s cubic-bezier(0.65, 0, 0.35, 1),
+    fill 0.3s;
+}
+/* a turning digit holds the old glyph and the new one on top of each other */
+.digits > span {
+  display: inline-grid;
+}
+.digits > span > span {
+  grid-area: 1 / 1;
+}
+.nav-links a:hover .stars {
+  color: var(--muted);
+}
+.nav-links a:hover .star {
+  fill: #e3b341;
+}
+.nav.dark .stars {
+  color: var(--night-dim);
+}
+.nav.dark .nav-links a:hover .stars {
+  color: #8d8d97;
+}

@@ -1,0 +1,454 @@
+// @vitest-environment jsdom
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { MessageText } from "./message-text";
+import { GuestAccessContext } from "../transport/context";
+import { renderDiagram } from "./mermaid-render";
+import { closedFence } from "./markdown-block";
+import { OpenHostFile } from "./tool-call";
+const highlights = vi.hoisted(() => vi.fn());
+vi.mock("lowlight", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("lowlight")>();
+  return {
+    ...actual,
+    createLowlight: (...args: Parameters<typeof actual.createLowlight>) => {
+      const highlighter = actual.createLowlight(...args);
+      const highlight = highlighter.highlight;
+      highlighter.highlight = (...args) => {
+        highlights(...args);
+        return highlight(...args);
+      };
+      return highlighter;
+    },
+  };
+});
+vi.mock("./mermaid-render", () => ({ renderDiagram: vi.fn() }));
+// Preview HTTP and decoding have their own integration tests; these cases own
+// Markdown rendering and workbench navigation independently of native access.
+vi.mock("./linked-media-preview", () => ({ LinkedMediaPreview: () => null }));
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+  document.documentElement.classList.remove("dark");
+});
+
+it("renders punctuation-ending Chinese bold labels and sentences beside prose", () => {
+  const view = render(
+    <MessageText
+      text={`- **提交状态：**请求处理中时禁用提交按钮；
+- **重试策略：**沿用同一订单标识再次提交。
+
+**支付失败后应保留表单内容。**用户可以检查信息后重试。`}
+    />,
+  );
+  expect(
+    Array.from(
+      view.container.querySelectorAll("strong"),
+      (node) => node.textContent,
+    ),
+  ).toEqual(["提交状态：", "重试策略：", "支付失败后应保留表单内容。"]);
+  expect(view.container.textContent).not.toContain("**");
+});
+
+it("supports CJK emphasis beside punctuation while retaining English and nested formatting", () => {
+  const view = render(
+    <MessageText
+      text={
+        "中文**“重点”**后文，*强调。*继续。\n\n日本語**強調。**続き\n\n한국어**강조(괄호)**뒤\n\n**English.** Text with ***nested emphasis*** and ~~deleted~~."
+      }
+    />,
+  );
+  expect(
+    Array.from(
+      view.container.querySelectorAll("strong"),
+      (node) => node.textContent,
+    ),
+  ).toEqual(["“重点”", "強調。", "강조(괄호)", "English.", "nested emphasis"]);
+  expect(view.container.querySelector("em")?.textContent).toBe("强调。");
+  expect(
+    view.container.querySelector("em strong, strong em")?.textContent,
+  ).toBe("nested emphasis");
+  expect(view.container.querySelector("del")?.textContent).toBe("deleted");
+});
+
+it("leaves escaped CJK emphasis, code, link destinations and formula source intact", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  const view = render(
+    <MessageText
+      text={
+        String.raw`**重点。**后文。
+
+\*\*转义。\*\*后文` +
+        " and `**代码。**后文`\n\n" +
+        String.raw`[**链接。**后文](https://example.com/**路径。**后文)
+
+$\text{**公式。**后文}$
+
+~~~text
+**代码块。**后文
+~~~`
+      }
+    />,
+  );
+  expect(
+    Array.from(
+      view.container.querySelectorAll("strong"),
+      (node) => node.textContent,
+    ),
+  ).toEqual(["重点。", "链接。"]);
+  expect(view.container.textContent).toContain("**转义。**后文");
+  expect(view.container.querySelector("p code")?.textContent).toBe(
+    "**代码。**后文",
+  );
+  expect(
+    screen.getByRole("link", { name: "链接。后文" }).getAttribute("href"),
+  ).toBe(encodeURI("https://example.com/**路径。**后文"));
+  expect(view.container.querySelector("annotation")?.textContent).toBe(
+    String.raw`\text{**公式。**后文}`,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+  await screen.findByText("Copied");
+  expect(writeText).toHaveBeenCalledWith("**代码块。**后文\n");
+});
+
+it("completes streamed CJK bold without swallowing following prose", () => {
+  const view = render(<MessageText text="**重点。" />);
+  expect(view.container.querySelector("strong")).toBeNull();
+  view.rerender(<MessageText text="**重点。**后文。" />);
+  expect(view.container.querySelector("strong")?.textContent).toBe("重点。");
+  expect(view.container.textContent).toBe("重点。后文。");
+});
+
+it("renders inline and display math with accessible source and scrollable display regions", () => {
+  const view = render(
+    <MessageText
+      text={String.raw`Inline $E = mc^2$.
+
+$$
+\frac{1}{2} + \sqrt{x}
+$$
+
+~~~math
+\sum_{i=1}^{n} i
+~~~
+`}
+    />,
+  );
+  expect(view.container.querySelectorAll(".katex")).toHaveLength(3);
+  expect(view.container.querySelectorAll("math")).toHaveLength(3);
+  expect(view.container.querySelector("annotation")?.textContent).toBe(
+    "E = mc^2",
+  );
+  expect(screen.getAllByRole("region", { name: "Math formula" })).toHaveLength(
+    2,
+  );
+  for (const region of screen.getAllByRole("region", { name: "Math formula" }))
+    expect(region.tabIndex).toBe(0);
+});
+
+it("renders backslash-delimited math before Markdown can consume its escapes", () => {
+  const view = render(
+    <MessageText
+      text={String.raw`Inline \(N\), \(a\), and \(b\).
+
+\[
+R = N\times a\times b
+\]
+
+Same-line display: \[x_1 + x_2\].
+
+> A quote with \(x_i^2\).
+
+- A list with \(\text{a * b} + x_i\).`}
+    />,
+  );
+  expect(view.container.querySelectorAll(".katex")).toHaveLength(7);
+  expect(screen.getAllByRole("region", { name: "Math formula" })).toHaveLength(
+    2,
+  );
+  expect(
+    Array.from(
+      view.container.querySelectorAll("annotation"),
+      (node) => node.textContent,
+    ),
+  ).toEqual([
+    "N",
+    "a",
+    "b",
+    "R = N\\times a\\times b",
+    "x_1 + x_2",
+    "x_i^2",
+    "\\text{a * b} + x_i",
+  ]);
+});
+
+it("leaves backslash examples, escaped delimiters, links and ordinary brackets literal", () => {
+  const source =
+    "`\\(x\\)`" +
+    String.raw` and \\(y\\) and [N] and (a).
+
+[Link](https://example.com/\(x\))
+
+~~~latex
+\[
+x_i
+\]
+~~~
+
+    \(indented\)
+
+$\text{literal \(x\)}$`;
+  const view = render(<MessageText text={source} />);
+  expect(view.container.querySelectorAll(".katex")).toHaveLength(1);
+  expect(view.container.textContent).toContain("[N] and (a)");
+  expect(screen.getByRole("link", { name: "Link" }).getAttribute("href")).toBe(
+    "https://example.com/(x)",
+  );
+  expect(view.container.querySelector("pre code")?.textContent).toBe(
+    "\\[\nx_i\n\\]\n",
+  );
+});
+
+it("completes streamed backslash math without swallowing later paragraphs", () => {
+  const view = render(<MessageText text={String.raw`Before \(\frac{1}`} />);
+  expect(view.container.querySelector(".katex")).toBeNull();
+  view.rerender(
+    <MessageText text={String.raw`Before \(\frac{1}{2}\) after`} />,
+  );
+  expect(view.container.querySelector("annotation")?.textContent).toBe(
+    "\\frac{1}{2}",
+  );
+  view.rerender(
+    <MessageText text={"\\[incomplete\n\nStill readable\n\n\\(x\\)"} />,
+  );
+  expect(screen.getByText("Still readable")).toBeTruthy();
+  expect(view.container.querySelectorAll(".katex")).toHaveLength(1);
+});
+
+it("preserves code and diagram source positions after backslash math", async () => {
+  vi.mocked(renderDiagram).mockResolvedValue("data:image/svg+xml,diagram");
+  const source = String.raw`\(x\)
+
+\[
+y
+\]
+
+~~~mermaid
+flowchart LR
+A --> B
+~~~`;
+  render(<MessageText text={source} />);
+  await screen.findByAltText("Mermaid diagram");
+  expect(renderDiagram).toHaveBeenCalledWith(
+    "flowchart LR\nA --> B\n",
+    expect.anything(),
+  );
+});
+
+it("keeps escaped dollars, inline code and ordinary code fences literal", () => {
+  const source = "\\$5 and \\$10; `$x$`\n\n```latex\n$E = mc^2$\n```";
+  const view = render(<MessageText text={source} />);
+  expect(view.container.querySelector(".katex")).toBeNull();
+  expect(view.container.textContent).toContain("$5 and $10; $x$");
+  expect(view.container.querySelector("pre code")?.textContent).toBe(
+    "$E = mc^2$\n",
+  );
+});
+
+it("recovers from incomplete streamed math and keeps malformed formulas readable", () => {
+  const view = render(<MessageText text={"Before $\\frac{1}"} />);
+  expect(view.container.textContent).toContain("Before");
+  view.rerender(<MessageText text={"Before $\\frac{1}{2}$ after"} />);
+  expect(view.container.querySelector(".katex")).not.toBeNull();
+  view.rerender(<MessageText text={"$\\frac{$\n\nStill readable"} />);
+  expect(view.container.querySelector(".katex-error")?.textContent).toBe(
+    "\\frac{",
+  );
+  expect(screen.getByText("Still readable")).toBeTruthy();
+});
+
+it("does not allow math to create links, remote images or trusted HTML", () => {
+  const view = render(
+    <MessageText
+      text={String.raw`$\href{https://example.com}{link}$
+
+$\includegraphics{https://example.com/image.png}$
+
+$\htmlClass{injected}{x}$
+
+<script>alert(1)</script>`}
+    />,
+  );
+  expect(view.container.querySelector("a, img, script, .injected")).toBeNull();
+});
+
+it("opens same-instance Host file links in the workbench and leaves external links separate", () => {
+  const open = vi.fn();
+  render(
+    <OpenHostFile value={open}>
+      <MessageText
+        text={
+          "[Open report](/threads/thread-a?native=files&native_path=%2Ftmp%2Freport.md) [Website](https://example.com/?native=files&native_path=%2Ftmp%2Fother.md)"
+        }
+      />
+    </OpenHostFile>,
+  );
+  const report = screen.getByRole("link", { name: "Open report" });
+  expect(report.getAttribute("target")).toBeNull();
+  fireEvent.click(report);
+  expect(open).toHaveBeenCalledWith("/tmp/report.md");
+  const website = screen.getByRole("link", { name: "Website" });
+  expect(website.getAttribute("target")).toBe("_blank");
+});
+
+it("keeps GFM alignment and wraps wide tables in a keyboard-scrollable region", () => {
+  const source = "| Name | Count |\n| :--- | ---: |\n| Ready | 123 |";
+  render(<MessageText text={source} />);
+  const region = screen.getByRole("region", { name: "Table" });
+  expect(region.tabIndex).toBe(0);
+  expect(screen.getByRole("cell", { name: "123" }).style.textAlign).toBe(
+    "right",
+  );
+});
+
+it("copies original code including newlines", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  render(<MessageText text={'```ts\nconst value = "test";\n```'} />);
+  fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+  await screen.findByText("Copied");
+  expect(writeText).toHaveBeenCalledWith('const value = "test";\n');
+});
+
+it("waits for a closing fence and does not rerender a complete diagram for later streamed prose", async () => {
+  vi.mocked(renderDiagram).mockResolvedValue("data:image/svg+xml,diagram");
+  const start = "```mermaid\nflowchart LR\nA --> B\n";
+  const view = render(<MessageText text={start} />);
+  expect(renderDiagram).not.toHaveBeenCalled();
+  expect(screen.getByText("Waiting for the complete diagram…")).toBeTruthy();
+  view.rerender(<MessageText text={`${start}\`\`\`\n`} />);
+  const image = await screen.findByAltText("Mermaid diagram");
+  expect(renderDiagram).toHaveBeenCalledTimes(1);
+  view.rerender(<MessageText text={`${start}\`\`\`\n\nMore output`} />);
+  expect(screen.getByAltText("Mermaid diagram")).toBe(image);
+  expect(renderDiagram).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Source" }));
+  expect(screen.getByText(/flowchart LR/)).toBeTruthy();
+});
+
+it("retains a diagram during theme replacement and ignores stale asynchronous results", async () => {
+  let resolve!: (value: string) => void;
+  vi.mocked(renderDiagram)
+    .mockResolvedValueOnce("data:image/svg+xml,light")
+    .mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+  render(<MessageText text={"```mermaid\nflowchart LR\nA --> B\n```"} />);
+  const image = (await screen.findByAltText(
+    "Mermaid diagram",
+  )) as HTMLImageElement;
+  act(() => document.documentElement.classList.add("dark"));
+  await waitFor(() => expect(renderDiagram).toHaveBeenCalledTimes(2));
+  expect(image.src).toBe("data:image/svg+xml,light");
+  await act(async () => resolve("data:image/svg+xml,dark"));
+  expect(image.src).toBe("data:image/svg+xml,dark");
+});
+
+it("falls back to exact source for invalid diagrams without hiding the rest of the message", async () => {
+  vi.mocked(renderDiagram).mockRejectedValue(new Error("Invalid syntax"));
+  render(
+    <MessageText text={"```mermaid\ninvalid syntax\n```\n\nStill readable"} />,
+  );
+  await screen.findByText(/Diagram preview unavailable/);
+  expect(screen.getByText("invalid syntax")).toBeTruthy();
+  expect(screen.getByText("Still readable")).toBeTruthy();
+});
+
+it("matches fence type and length instead of mistaking partial or nested backticks for completion", () => {
+  expect(closedFence("```mermaid\nflowchart LR\n```")).toBe(true);
+  expect(closedFence("~~~~mermaid\nflowchart LR\n~~~~")).toBe(true);
+  expect(closedFence("````mermaid\nflowchart LR\n```")).toBe(false);
+  expect(closedFence("```mermaid\nflowchart LR\n~~~")).toBe(false);
+});
+
+it("highlights declared code without changing its source bytes and leaves unknown languages as text", () => {
+  const source = 'const label = "<script>alert(1)</script>";\n';
+  const view = render(
+    <MessageText text={`\`\`\`typescript\n${source}\`\`\``} />,
+  );
+  const code = view.container.querySelector("pre code")!;
+  expect(code.textContent).toBe(source);
+  expect(code.querySelector(".hljs-keyword")).not.toBeNull();
+  expect(view.container.querySelector("script")).toBeNull();
+  view.rerender(
+    <MessageText text={`\`\`\`unknown-language\n${source}\`\`\``} />,
+  );
+  expect(view.container.querySelector("pre code")?.textContent).toBe(source);
+  expect(view.container.querySelector(".hljs-keyword")).toBeNull();
+});
+
+it("retains highlighted code and copy state while later prose streams", async () => {
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: vi.fn().mockResolvedValue(undefined) },
+  });
+  const prefix = "```typescript\nconst value = 1;\n```\n\n";
+  const view = render(<MessageText text={prefix} />);
+  const keyword = view.container.querySelector(".hljs-keyword");
+  fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+  await screen.findByText("Copied");
+  for (let index = 1; index <= 30; index++)
+    view.rerender(<MessageText text={prefix + "streaming ".repeat(index)} />);
+  expect(highlights).toHaveBeenCalledTimes(1);
+  expect(view.container.querySelector(".hljs-keyword")).toBe(keyword);
+  expect(screen.getByText("Copied")).toBeTruthy();
+  view.rerender(
+    <MessageText text={prefix.replace("value = 1", "value = 2")} />,
+  );
+  expect(highlights).toHaveBeenCalledTimes(2);
+  expect(view.container.querySelector("pre code")?.textContent).toBe(
+    "const value = 2;\n",
+  );
+});
+
+it("keeps guest transcript links readable without opening owner pages or Host previews", () => {
+  render(
+    <GuestAccessContext
+      value={{
+        title: "Shared",
+        grant: {
+          share_id: "share-one",
+          scope: "thread",
+          target_id: "thread-one",
+          permission: "view",
+          created_at: "2026-10-19",
+          expires_at: "2026-10-20",
+        },
+      }}
+    >
+      <MessageText text="[Report](/threads/other?native=files&native_path=%2Ftmp%2Freport.png) [Settings](/settings) [Broken](http://[) [External](https://example.com)" />
+    </GuestAccessContext>,
+  );
+  expect(screen.getByText("Report").tagName).toBe("SPAN");
+  expect(screen.getByText("Settings").tagName).toBe("SPAN");
+  expect(screen.getAllByRole("link")).toHaveLength(1);
+  expect(
+    screen.getByRole("link", { name: "External" }).getAttribute("href"),
+  ).toBe("https://example.com");
+});

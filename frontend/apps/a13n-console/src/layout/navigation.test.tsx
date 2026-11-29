@@ -1,0 +1,340 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  render as renderUI,
+  screen,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { SettingsLayout } from "../features/settings/layout";
+import { Shell } from "./shell";
+import { AppearanceProvider } from "./appearance";
+
+function render(ui: ReactNode) {
+  return renderUI(<AppearanceProvider>{ui}</AppearanceProvider>);
+}
+
+vi.mock("../auth/context", () => ({
+  useClient: () => ({
+    workspace: () => ({
+      GET: async () => ({
+        data: { items: [], next_cursor: null },
+        response: new Response(),
+      }),
+    }),
+  }),
+  useAuth: () => ({
+    data: { user: { value: { name: "Alex", email: "alex@example.com" } } },
+    logout: vi.fn(),
+  }),
+}));
+const access = vi.hoisted(() => ({ organizationAdmin: false }));
+vi.mock("./workspace", () => {
+  const useAccess = () => ({
+    basePath: "/workspace/ws_design",
+    workspace: { id: "ws_design", name: "Design" },
+    organization: { key: "acme", name: "Organization" },
+    workspaces: [{ id: "ws_design", name: "Design" }],
+    organizationCan: () => access.organizationAdmin,
+    can: () => true,
+  });
+  return { useWorkspace: useAccess, useAccess };
+});
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (key: string) => key,
+    i18n: { resolvedLanguage: "en" },
+  }),
+}));
+beforeEach(() =>
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  ),
+);
+beforeEach(() => {
+  Element.prototype.scrollIntoView = vi.fn();
+  localStorage.removeItem("a13n-console-theme");
+});
+afterEach(() => {
+  cleanup();
+  localStorage.removeItem("a13n-console-theme");
+  document.documentElement.classList.remove("dark");
+  access.organizationAdmin = false;
+  vi.unstubAllGlobals();
+});
+
+it("keeps navigation docked at a medium width and opens settings without losing navigation", async () => {
+  // At 960px the former lg drawer query matched, while the md query does not.
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(width < 1024px)",
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }));
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={["/workspace/ws_design/home"]}>
+        <Routes>
+          <Route path="/workspace/:workspaceId" element={<Shell />}>
+            <Route path="agents" element={<h1>Agent directory</h1>} />
+            <Route
+              path="home"
+              element={
+                <>
+                  <h1>Main workspace</h1>
+                  <input aria-label="Task name" />
+                </>
+              }
+            />
+            <Route
+              path="settings/:section?"
+              element={
+                <SettingsLayout
+                  scope="workspace"
+                  content={{
+                    general: <p>Workspace general</p>,
+                    members: <p>Workspace members</p>,
+                  }}
+                />
+              }
+            />
+          </Route>
+          <Route
+            path="/settings/:section?"
+            element={
+              <SettingsLayout
+                scope="personal"
+                content={{
+                  profile: <p>Personal profile</p>,
+                  language: <p>Display language choice</p>,
+                }}
+              />
+            }
+          />
+          <Route path="/" element={<Shell />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(
+    screen.getByRole("complementary", { name: "Main navigation" }),
+  ).toBeTruthy();
+  expect(
+    within(screen.getByRole("navigation", { name: "Workspace navigation" }))
+      .getAllByRole("link")
+      .map((link) => link.textContent),
+  ).toEqual(["New", "Apps and templates"]);
+  expect(screen.getByRole("button", { name: "Asset library" })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "API keys" })).toBeNull();
+  await user.type(
+    screen.getByRole("textbox", { name: "Task name" }),
+    "Draft task",
+  );
+  await user.click(screen.getByRole("button", { name: /Alex$/ }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Dark" }));
+  expect(document.documentElement.classList.contains("dark")).toBe(true);
+  expect(localStorage.getItem("a13n-console-theme")).toBe("dark");
+  expect(
+    screen
+      .getByRole("menuitemradio", { name: "Dark" })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
+  expect(
+    (screen.getByRole("textbox", { name: "Task name" }) as HTMLInputElement)
+      .value,
+  ).toBe("Draft task");
+  await user.keyboard("{ArrowDown}{Enter}");
+  expect(
+    screen
+      .getByRole("menuitemradio", { name: "Follow system" })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
+  expect(localStorage.getItem("a13n-console-theme")).toBe("system");
+  expect(document.documentElement.classList.contains("dark")).toBe(false);
+  expect(screen.getByRole("heading", { name: "Main workspace" })).toBeTruthy();
+  expect(screen.queryByRole("menuitem", { name: "Profile" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "Preferences" })).toBeNull();
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: /Alex$/ }));
+  await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+  expect(screen.getByText("Workspace general")).toBeTruthy();
+  expect(
+    screen.queryByRole("complementary", { name: "Main navigation" }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("navigation", { name: "Settings navigation" }),
+  ).toBeTruthy();
+  expect(screen.getAllByRole("complementary")).toHaveLength(1);
+  expect(
+    screen.getByRole("link", { name: "API keys" }).getAttribute("href"),
+  ).toBe("/workspace/ws_design/api-keys");
+  await user.click(
+    within(
+      screen.getByRole("navigation", { name: "Settings navigation" }),
+    ).getByRole("link", { name: "Members" }),
+  );
+  expect(screen.getByText("Workspace members")).toBeTruthy();
+  expect(screen.queryByText("Workspace general")).toBeNull();
+  await user.click(screen.getByRole("link", { name: "Back to workspace" }));
+  expect(
+    screen.getByRole("complementary", { name: "Main navigation" }),
+  ).toBeTruthy();
+  expect(
+    screen.queryByRole("navigation", { name: "Settings navigation" }),
+  ).toBeNull();
+});
+
+it("keeps management links inside settings and restores the selected category from its URL", async () => {
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={["/workspace/ws_design/models"]}>
+        <Routes>
+          <Route path="/workspace/:workspaceId" element={<Shell />}>
+            <Route path="models" element={<p>Model directory</p>} />
+            <Route path="memory-spaces" element={<p>Space directory</p>} />
+            <Route path="memories" element={<p>Memory directory</p>} />
+            <Route path="environments" element={<p>Template directory</p>} />
+            <Route path="monitoring" element={<p>Environment metrics</p>} />
+            <Route
+              path="environments/instances"
+              element={<p>Instance directory</p>}
+            />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(
+    screen.queryByRole("navigation", { name: "Workspace navigation" }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("navigation", { name: "Settings navigation" }),
+  ).toBeTruthy();
+  await user.click(screen.getByRole("link", { name: "Models" }));
+  expect(screen.getByText("Model directory")).toBeTruthy();
+  await user.click(screen.getByRole("link", { name: "Memories" }));
+  expect(screen.getByText("Memory directory")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Memory Spaces" })).toBeTruthy();
+  expect(
+    screen.getByRole("link", { name: "Memories" }).getAttribute("aria-current"),
+  ).toBe("page");
+  await user.click(screen.getByRole("link", { name: "Environment templates" }));
+  await user.click(screen.getByRole("link", { name: "Environment instances" }));
+  expect(screen.getByText("Instance directory")).toBeTruthy();
+  expect(
+    screen
+      .getByRole("link", { name: "Environment instances" })
+      .getAttribute("aria-current"),
+  ).toBe("page");
+  await user.click(screen.getByRole("link", { name: "Metrics" }));
+  expect(screen.getByText("Environment metrics")).toBeTruthy();
+  expect(
+    screen
+      .getByRole("link", { name: "Environment templates" })
+      .getAttribute("href"),
+  ).toBe("/workspace/ws_design/environments");
+  expect(screen.queryByRole("link", { name: "Templates" })).toBeNull();
+  expect(
+    screen.getByRole("link", { name: "Metrics" }).getAttribute("aria-current"),
+  ).toBe("page");
+  expect(screen.queryByRole("tablist")).toBeNull();
+});
+
+it("lists workspaces in the switcher and marks the current one", async () => {
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={["/workspace/ws_design/home"]}>
+        <Routes>
+          <Route path="/workspace/:workspaceId/*" element={<Shell />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await user.click(screen.getByRole("button", { name: "Workspace menu" }));
+  expect(
+    screen.queryByRole("menuitem", { name: "Workspace settings" }),
+  ).toBeNull();
+  expect(
+    (await screen.findByRole("menuitem", { name: "Design" })).getAttribute(
+      "aria-current",
+    ),
+  ).toBe("true");
+  expect(
+    screen.queryByRole("menuitem", { name: "Create workspace" }),
+  ).toBeNull();
+});
+
+it("searches the settings navigation without changing the selected page", async () => {
+  access.organizationAdmin = true;
+  const user = userEvent.setup();
+  render(
+    <MemoryRouter initialEntries={["/workspace/ws_design/settings/general"]}>
+      <Routes>
+        <Route
+          path="/workspace/:workspaceId/settings/:section?"
+          element={
+            <SettingsLayout
+              scope="workspace"
+              content={{ general: <p>Workspace general</p> }}
+            />
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const navigation = within(
+    screen.getByRole("navigation", { name: "Settings navigation" }),
+  );
+  expect(navigation.getByRole("link", { name: "Providers" })).toBeTruthy();
+  await user.type(
+    screen.getByRole("searchbox", { name: "Search settings" }),
+    "password",
+  );
+  expect(screen.getByText("No matching settings")).toBeTruthy();
+  expect(screen.getByText("Workspace general")).toBeTruthy();
+  await user.clear(screen.getByRole("searchbox", { name: "Search settings" }));
+  await user.type(
+    screen.getByRole("searchbox", { name: "Search settings" }),
+    "members",
+  );
+  expect(navigation.getAllByRole("link")).toHaveLength(2);
+});
+
+it("collapses the settings navigation after selecting a section", async () => {
+  const user = userEvent.setup();
+  render(
+    <MemoryRouter initialEntries={["/settings/profile"]}>
+      <Routes>
+        <Route
+          path="/settings/:section?"
+          element={
+            <SettingsLayout
+              scope="personal"
+              content={{
+                profile: <p>Profile form</p>,
+                security: <p>Security form</p>,
+              }}
+            />
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const toggle = screen.getByRole("button", { name: "Settings" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  await user.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  await user.click(screen.getByRole("link", { name: "Security" }));
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.getByText("Security form")).toBeTruthy();
+});

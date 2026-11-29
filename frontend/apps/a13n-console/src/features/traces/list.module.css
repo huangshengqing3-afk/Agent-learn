@@ -1,0 +1,254 @@
+/* Traces list ------------------------------------------------------------ */
+.providerChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  font-weight: 400;
+}
+.providerChip img {
+  display: block;
+}
+
+/* Fixed columns; the trace identity takes the rest and truncates. */
+.traceTable {
+  table-layout: fixed;
+}
+.traceTable th[data-column="run"] {
+  width: 148px;
+}
+.traceTable th[data-column="level"] {
+  width: 96px;
+}
+.traceTable th[data-column="duration"] {
+  width: 96px;
+}
+.traceTable th[data-column="cost"] {
+  width: 96px;
+}
+.traceTable th[data-column="started"] {
+  width: 176px;
+}
+.traceTable th,
+.traceTable td[data-column="started"] {
+  white-space: nowrap;
+}
+/* The timestamp keeps its own inset so it never touches the cost column. */
+.traceTable th[data-column="started"],
+.traceTable td[data-column="started"] {
+  padding-inline-start: 16px;
+}
+.traceTable td[data-column="started"],
+.traceTable td[data-column="duration"],
+.traceTable td[data-column="cost"] {
+  font-variant-numeric: tabular-nums;
+}
+/* The run stays one click away on the trace itself. */
+@container (width < 1100px) {
+  .traceTable [data-column="run"] {
+    display: none;
+  }
+  .traceTable th[data-column="started"] {
+    width: 156px;
+  }
+}
+
+.traceCopy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.traceName {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--a13n-text);
+  font-size: var(--a13n-text-sm);
+  font-weight: 500;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.traceName:hover {
+  text-decoration: underline;
+}
+/* An ID with its copy action, which shows on row hover. */
+.copyable {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  color: var(--a13n-secondary);
+}
+@media (hover: hover) {
+  .copyable button {
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+  tr:hover .copyable button,
+  .copyable button:focus-visible {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .copyable button {
+    transition: none;
+  }
+}
+.runLink {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.runLink:hover {
+  color: var(--a13n-text);
+  text-decoration: underline;
+}
+.sortButton {
+  min-height: 28px;
+  padding-inline: 4px;
+  margin-inline: -4px;
+}
+
+/* Filters ---------------------------------------------------------------- */
+/* Reads like the time range beside it: muted label, regular-weight value. */
+.filterTrigger {
+  font-weight: 400;
+}
+.filterTrigger > svg:last-child {
+  color: var(--a13n-secondary);
+}
+.chipLabel {
+  color: var(--a13n-secondary);
+}
+.filterCount {
+  min-width: 18px;
+  padding-inline: 5px;
+  border-radius: 999px;
+  background: var(--a13n-selected);
+  font-size: var(--a13n-text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  text-align: center;
+}
+.metadataPopup {
+  width: min(400px, calc(100vw - 24px));
+}
+.filterPopover {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.metadataRows {
+  display: grid;
+  gap: 8px;
+}
+.metadataRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+.metadataRow [data-slot="select-trigger"] {
+  width: 100%;
+}
+.metadataFooter {
+  align-items: center;
+}
+.metadataFooter > span {
+  flex: 1 1 180px;
+}
+/* The add action lines up with the fields' text, not the popover edge. */
+.addFilter {
+  margin-inline-start: -8px;
+}
+/* Rows for the previous filters stay readable, dimmed, until the next page lands. */
+.results {
+  transition: opacity 120ms ease;
+}
+.results[aria-busy] {
+  opacity: 0.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .results {
+    transition: none;
+  }
+}
+
+/* Metric filters share one compact entry; applied values live below the toolbar. */
+.metricPopup {
+  width: min(340px, calc(100vw - 24px));
+}
+.metricSection {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+.metricLegend {
+  width: 100%;
+  margin-bottom: 6px;
+  font-size: var(--a13n-text-sm);
+  font-weight: 500;
+}
+.metricLegend span {
+  float: inline-end;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  font-weight: 400;
+}
+.metricBounds {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.metricBound {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+}
+.rangeError {
+  margin-top: 8px;
+  color: var(--destructive);
+  font-size: var(--a13n-text-xs);
+}
+.activeMetricFilters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+.activeMetricFilter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 100%;
+  padding: 0 2px 0 9px;
+  border-radius: var(--a13n-radius-chip);
+  background: var(--a13n-surface);
+  font-size: var(--a13n-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.activeMetricFilter button {
+  color: var(--a13n-secondary);
+}
+.metricValue {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.clearMetricFilters {
+  height: 26px;
+  padding-inline: 6px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  font-weight: 400;
+}

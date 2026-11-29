@@ -1,0 +1,219 @@
+"""Provider-neutral shared desktop observations and bounded input gestures."""
+
+from __future__ import annotations
+
+import secrets
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from a13n_harness.environment.accessibility import (
+    AccessibilityContent,
+    AccessibilityDescription,
+    AccessibilityRangeResult,
+    AccessibilityTree,
+)
+from a13n_harness.environment.accessibility_mutations import AccessibilityMutationResult
+from a13n_harness.environment.models import EnvironmentAction, EnvironmentError, EnvironmentOperationReceipt
+
+
+class ComputerTarget(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    target_id: str
+    name: str
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+
+
+class ComputerDescription(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    targets: tuple[ComputerTarget, ...]
+    observe_ready: bool
+    input_ready: bool
+    scroll_units: tuple[Literal["pixels", "steps"], ...] = ("pixels",)
+
+
+class ComputerObservation(BaseModel):
+    """Geometry reference pinned to one execution incarnation, not a freshness claim."""
+
+    model_config = ConfigDict(frozen=True)
+    execution_id: str
+    observed_generation: str
+    observation_id: str
+    target_id: str
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+    mime_type: Literal["image/jpeg", "image/png"]
+    captured_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ComputerScreenshot:
+    observation: ComputerObservation
+    data: bytes
+    # Identify this capture through native model content, independently of identical pixels.
+    image_identifier: str = field(default_factory=lambda: f"screen-{secrets.token_hex(12)}")
+
+
+class ComputerRegion(BaseModel):
+    """Half-open rectangle edges in the source observation's coordinate frame."""
+
+    model_config = ConfigDict(frozen=True)
+    left: int = Field(ge=0)
+    top: int = Field(ge=0)
+    right: int = Field(ge=0)
+    bottom: int = Field(ge=0)
+
+    def validate_bounds(self, width: int, height: int) -> None:
+        if not (self.left < self.right <= width and self.top < self.bottom <= height):
+            raise EnvironmentError("Region is outside the observation or empty.", code="environment_request_invalid")
+
+
+class ComputerZoomImage(BaseModel):
+    """Image metadata only; this does not establish a pointer-coordinate reference."""
+
+    model_config = ConfigDict(frozen=True)
+    source_observation_id: str
+    target_id: str
+    source_width: int = Field(ge=1)
+    source_height: int = Field(ge=1)
+    region: ComputerRegion
+    image_width: int = Field(ge=1)
+    image_height: int = Field(ge=1)
+    mime_type: Literal["image/jpeg", "image/png"]
+    captured_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ComputerZoom:
+    image: ComputerZoomImage
+    data: bytes
+
+
+class ComputerPoint(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+
+
+type ComputerButton = Literal["left", "right", "middle"]
+
+
+class ComputerClick(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    kind: Literal["click"] = "click"
+    observation: ComputerObservation
+    point: ComputerPoint
+    button: ComputerButton = "left"
+    count: int = Field(default=1, ge=1, le=2)
+
+
+class ComputerMove(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    kind: Literal["move"] = "move"
+    observation: ComputerObservation
+    point: ComputerPoint
+
+
+class ComputerDrag(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    kind: Literal["drag"] = "drag"
+    observation: ComputerObservation
+    start: ComputerPoint
+    end: ComputerPoint
+    button: ComputerButton = "left"
+    duration_ms: int = Field(default=500, ge=100, le=3000)
+
+
+class ComputerScroll(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    kind: Literal["scroll"] = "scroll"
+    observation: ComputerObservation
+    point: ComputerPoint
+    delta_x: int = Field(default=0, ge=-10000, le=10000)
+    delta_y: int = Field(default=0, ge=-10000, le=10000)
+    unit: Literal["pixels", "steps"] = "pixels"
+
+
+class ComputerTypeText(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    kind: Literal["type_text"] = "type_text"
+    text: str = Field(min_length=1, max_length=16384)
+
+
+class ComputerPressKeys(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    kind: Literal["press_keys"] = "press_keys"
+    keys: tuple[str, ...] = Field(min_length=1, max_length=8)
+
+
+type ComputerInput = ComputerClick | ComputerMove | ComputerDrag | ComputerScroll | ComputerTypeText | ComputerPressKeys
+
+COMPUTER_INPUT_ACTIONS = {
+    "click": EnvironmentAction.COMPUTER_CLICK,
+    "move": EnvironmentAction.COMPUTER_MOVE,
+    "drag": EnvironmentAction.COMPUTER_DRAG,
+    "scroll": EnvironmentAction.COMPUTER_SCROLL,
+    "type_text": EnvironmentAction.COMPUTER_TYPE_TEXT,
+    "press_keys": EnvironmentAction.COMPUTER_PRESS_KEYS,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ComputerActionResult:
+    receipt: EnvironmentOperationReceipt
+    effect: Literal["not_executed", "executed", "partial", "unknown"]
+    input_cleanup_complete: bool
+
+
+class ComputerClipboard(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    status: Literal["text", "no_content", "no_text"]
+    text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ComputerClipboardWriteResult:
+    receipt: EnvironmentOperationReceipt
+    effect: Literal["not_executed", "executed", "partial", "unknown"]
+    cleanup_complete: bool
+
+
+@dataclass(slots=True)
+class ComputerCall:
+    """A Computer request and validated result shared with the Host's admission scope."""
+
+    action: EnvironmentAction
+    observation: ComputerObservation | None = None
+    result: (
+        ComputerActionResult
+        | ComputerClipboardWriteResult
+        | ComputerScreenshot
+        | ComputerDescription
+        | ComputerClipboard
+        | ComputerZoom
+        | AccessibilityDescription
+        | AccessibilityTree
+        | AccessibilityContent
+        | AccessibilityRangeResult
+        | AccessibilityMutationResult
+        | None
+    ) = None
+
+
+class ProviderComputerOperations(Protocol):
+    async def read_clipboard(self, *, max_bytes: int = 16384) -> ComputerClipboard: ...
+
+    async def write_clipboard(self, text: str) -> ComputerClipboardWriteResult: ...
+
+    async def describe(self) -> ComputerDescription: ...
+
+    async def observe(self, *, target_id: str | None = None, max_dimension: int = 1280) -> ComputerScreenshot: ...
+
+    async def zoom(
+        self, observation: ComputerObservation, region: ComputerRegion, *, max_dimension: int = 1280
+    ) -> ComputerZoom: ...
+
+    async def execute(self, request: ComputerInput) -> ComputerActionResult: ...

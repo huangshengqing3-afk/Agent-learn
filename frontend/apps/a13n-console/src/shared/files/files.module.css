@@ -1,0 +1,227 @@
+/* One file workspace for memory, skill and candidate readers. */
+.browser {
+  display: grid;
+  grid-template-columns: var(--explorer-width, 260px) 5px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 320px;
+  height: max(480px, calc(100dvh - 300px));
+  overflow: hidden;
+  border: 1px solid var(--a13n-border-soft);
+  border-radius: var(--a13n-radius-group);
+  background: var(--a13n-surface);
+}
+.browser[data-full-height] {
+  flex: 1;
+  height: auto;
+  min-height: 180px;
+}
+.browser[data-collapsed] {
+  grid-template-columns: 0 0 minmax(0, 1fr);
+}
+.browser[data-collapsed] .tree {
+  visibility: hidden;
+  padding: 0;
+}
+.tree {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 8px 12px;
+}
+.treeBody {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+}
+.treeHeading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  flex: none;
+  margin: 0 8px 6px;
+  color: var(--a13n-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+.treeHeading > :first-child {
+  flex: 1;
+}
+.treeCount {
+  font-variant-numeric: tabular-nums;
+}
+.tree svg {
+  flex: none;
+}
+.expanded {
+  transform: rotate(90deg);
+}
+.fileRow {
+  display: flex;
+  align-items: center;
+  border-radius: var(--a13n-radius-row);
+}
+.fileRow:hover {
+  background: var(--a13n-hover);
+}
+.fileRow[data-selected] {
+  background: var(--a13n-selected);
+}
+.fileActions {
+  flex: none;
+  margin-right: 4px;
+  color: var(--a13n-secondary);
+}
+.fileButton {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  color: var(--a13n-text-supporting);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.fileButton > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fileButton:hover,
+.fileButton[aria-selected="true"] {
+  color: var(--a13n-text);
+}
+.fileButton:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: -2px;
+}
+.resize {
+  cursor: col-resize;
+  touch-action: none;
+  border-left: 1px solid var(--a13n-border-soft);
+}
+.resize:hover,
+.resize:focus-visible {
+  background: var(--a13n-selected);
+  outline: none;
+}
+.document {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+}
+.documentBody {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.backFiles {
+  display: none;
+}
+.documentHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 46px;
+  flex: none;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--a13n-border-soft);
+}
+.documentIdentity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.documentPath {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  font-size: 12px;
+}
+.documentPath > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.documentPath > small {
+  flex: none;
+  color: var(--a13n-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.documentActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.markdown {
+  padding: 20px 28px 32px;
+}
+.notice {
+  margin: 0;
+  padding: 24px 20px;
+  color: var(--a13n-secondary);
+  font-size: 13px;
+}
+.documentBody > [data-slot="alert"] {
+  margin: 16px;
+}
+@media (max-width: 767px) {
+  .browser,
+  .browser[data-collapsed] {
+    grid-template-columns: minmax(0, 1fr);
+    height: max(440px, calc(100dvh - 300px));
+  }
+  .resize,
+  .document,
+  .toggleExplorer {
+    display: none;
+  }
+  .browser .tree {
+    visibility: visible;
+    padding: 0 8px 12px;
+  }
+  .browser[data-mobile-file] .tree {
+    display: none;
+  }
+  .browser[data-mobile-file] .document {
+    display: flex;
+  }
+  .backFiles {
+    display: inline-flex;
+    flex: none;
+  }
+  .documentIdentity {
+    flex-basis: 100%;
+  }
+  .markdown {
+    padding: 16px 18px 24px;
+  }
+}
+@media (pointer: coarse) {
+  .fileButton,
+  .fileActions,
+  .documentActions button,
+  .documentIdentity button {
+    min-height: 44px;
+  }
+  .fileActions,
+  .documentActions button {
+    min-width: 44px;
+  }
+}

@@ -1,0 +1,623 @@
+/* List page ------------------------------------------------------------- */
+.page {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 32px var(--console-page-gutter) 64px;
+}
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 16px;
+  border-radius: 4px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  text-decoration: none;
+}
+.back:hover {
+  color: var(--a13n-text);
+}
+.back:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: 3px;
+}
+/* Actions move under the title before the title has to break. */
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px 24px;
+}
+.header > :first-child {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+.titleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.titleRow h1 {
+  margin: 0;
+  font-size: var(--a13n-text-2xl);
+  font-weight: 500;
+  letter-spacing: var(--a13n-tracking-title);
+  line-height: 32px;
+  overflow-wrap: anywhere;
+}
+.count {
+  align-self: flex-end;
+  margin-bottom: 2px;
+  color: var(--a13n-tertiary);
+  font-size: var(--a13n-text-lg);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.description {
+  max-width: 72ch;
+  margin: 4px 0 0;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-sm);
+  line-height: 20px;
+}
+.actions {
+  composes: compact from "../controls.module.css";
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.actions[hidden] {
+  display: none;
+}
+.toolbar {
+  margin-top: 28px;
+}
+.body {
+  margin-top: 28px;
+}
+.toolbar + .body {
+  margin-top: 16px;
+}
+
+/* Detail page ----------------------------------------------------------- */
+.detailPage {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 32px var(--console-page-gutter) 120px;
+}
+.identity {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.titleBlock {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+/* Centre status and edit controls on the title; wrap without squeezing them. */
+.detailTitleRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.detailTitleRow h1 {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--a13n-text-2xl);
+  font-weight: 500;
+  letter-spacing: var(--a13n-tracking-title);
+  line-height: 32px;
+  overflow-wrap: break-word;
+}
+.detailTitleRow > :not(h1) {
+  flex: none;
+}
+.subtitle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-sm);
+}
+.subtitle .dot {
+  color: var(--a13n-border);
+}
+/* A summary keeps two lines; the full text is in its title. */
+.subtitleText {
+  display: -webkit-box;
+  overflow: hidden;
+  max-width: 72ch;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.expandableDescription {
+  flex-basis: 100%;
+  min-width: 0;
+  max-width: 72ch;
+}
+.identity[data-expandable-description="true"] {
+  align-items: flex-start;
+}
+.expandableDescription .subtitleText {
+  white-space: pre-wrap;
+}
+.subtitleText[data-expanded="true"] {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+.tabs {
+  composes: tabStrip from "../shared.module.css";
+  margin-top: 24px;
+}
+.tabs [data-slot="tabs-tab"] > [data-slot="tab-count"] {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--a13n-surface);
+  font-size: var(--a13n-text-2xs);
+  color: var(--a13n-secondary);
+}
+.content {
+  container-type: inline-size;
+  padding-top: 24px;
+}
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 256px;
+  gap: 28px 48px;
+  align-items: start;
+}
+.layout[data-rail="false"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.main {
+  display: grid;
+  gap: 32px;
+  min-width: 0;
+}
+.rail {
+  position: sticky;
+  top: 24px;
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.railSection {
+  margin: 0;
+  padding: 6px 16px 8px;
+  border-radius: var(--a13n-radius-group);
+  background: var(--a13n-surface);
+}
+.railSection h2 {
+  margin: 0;
+  padding: 10px 0 6px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-2xs);
+  font-weight: 500;
+}
+.railRow {
+  display: grid;
+  gap: 3px;
+  padding: 9px 0;
+  font-size: var(--a13n-text-sm);
+}
+.railRow dt {
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+}
+.railRow dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.railRow dd > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.railNote {
+  padding: 0 16px;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+  line-height: 1.6;
+}
+
+/* Section --------------------------------------------------------------- */
+.section {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.sectionHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.sectionHeader > :first-child {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.sectionHeader h2 {
+  margin: 0;
+  font-size: var(--a13n-text-lg);
+  font-weight: 500;
+  letter-spacing: var(--a13n-tracking-heading);
+  line-height: 20px;
+}
+/* A section action centres on the title line, not on title and summary. */
+.sectionActions {
+  composes: secondary from "../controls.module.css";
+  max-width: 100%;
+  flex-wrap: wrap;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-block: -4px;
+}
+.sectionHeader p {
+  margin: 1px 0 0;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-sm);
+  line-height: 20px;
+}
+.sectionBody {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-width: 0;
+}
+.sectionBody:empty {
+  display: none;
+}
+.sectionGroup > .sectionBody {
+  gap: 32px;
+}
+/* A subsection reads as a labelled field of its group. */
+.subsection {
+  gap: 10px;
+}
+.subsection > .sectionHeader {
+  align-items: center;
+  min-height: 28px;
+}
+.subsection > .sectionHeader h3 {
+  margin: 0;
+  font-size: var(--a13n-text-sm);
+  font-weight: 500;
+  line-height: 20px;
+}
+.subsection > .sectionHeader .sectionActions {
+  margin-block: 0;
+}
+
+/* Sections as rows ------------------------------------------------------ */
+.sections {
+  --sections-title: clamp(176px, 26cqi, 248px);
+  container-type: inline-size;
+  display: grid;
+  gap: 56px;
+  min-width: 0;
+}
+@container (min-width: 720px) {
+  .sections > .section {
+    grid-template-columns: var(--sections-title) minmax(0, 1fr);
+    gap: 0 48px;
+  }
+  .sections > .section > .sectionHeader {
+    position: sticky;
+    top: var(--sections-sticky-top, 24px);
+    align-self: start;
+    flex-direction: column;
+    gap: 12px;
+  }
+  /* The wrapping basis is a width only in the row layout. */
+  .sections > .section > .sectionHeader > :first-child {
+    flex: none;
+  }
+  .sections > .section > .sectionHeader .sectionActions {
+    margin-block: 0;
+  }
+}
+@container (max-width: 719px) {
+  .sections > .section {
+    gap: 16px;
+  }
+}
+@media (width < 640px) {
+  .sections {
+    gap: 40px;
+  }
+}
+
+/* Save bar -------------------------------------------------------------- */
+.saveBar {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  z-index: 20;
+  transform: translateX(-50%);
+  width: min(760px, calc(100% - 48px));
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 16px;
+  border-radius: var(--a13n-radius-group);
+  background: var(--a13n-elevated);
+  box-shadow:
+    0 12px 32px color-mix(in srgb, var(--a13n-text) 12%, transparent),
+    0 1px 2px color-mix(in srgb, var(--a13n-text) 6%, transparent);
+}
+/* Beside the desktop sidebar the bar centres on the content column. */
+@media (width >= 768px) {
+  .saveBar {
+    left: calc(50% + var(--sidebar-width, 0px) / 2);
+    width: min(760px, calc(100% - var(--sidebar-width, 0px) - 48px));
+  }
+}
+.saveStatus {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: var(--a13n-text-sm);
+}
+.saveStatus small {
+  display: block;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+}
+.savePulse {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--warning) 20%, transparent);
+}
+.saveNote {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.saveActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-left: auto;
+}
+
+/* The rail folds on the content width, not the viewport, so a narrow window
+   and a narrow content column behave the same. */
+@container (max-width: 900px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rail {
+    position: static;
+    order: -1;
+  }
+  .layout[data-folded-rail="hidden"] .rail {
+    display: none;
+  }
+  .railSection {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 0 20px;
+    padding: 6px 16px;
+  }
+  .railSection h2 {
+    grid-column: 1 / -1;
+  }
+}
+@media (width < 768px) {
+  .page {
+    padding-block: 16px 40px;
+  }
+  .header {
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .header > :first-child {
+    flex: 1 1 200px;
+  }
+  .actions {
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .toolbar {
+    margin-top: 14px;
+  }
+  .identity {
+    align-items: flex-start;
+  }
+  .detailPage {
+    padding: 16px var(--console-page-gutter) 140px;
+  }
+  .saveBar {
+    flex-wrap: wrap;
+  }
+  .saveNote {
+    order: 3;
+    flex-basis: 100%;
+  }
+}
+
+/* Side panel ------------------------------------------------------------ */
+.panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100vw;
+  background: var(--a13n-elevated);
+  box-shadow: -18px 0 40px color-mix(in srgb, var(--a13n-text) 10%, transparent);
+}
+.panelResizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.panelResizer:hover,
+.panelResizer:active {
+  background: color-mix(in srgb, var(--a13n-text) 8%, transparent);
+}
+.panelHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  padding: 14px 12px 12px 20px;
+}
+.panelTitle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: var(--a13n-text-lg);
+  font-weight: 500;
+}
+.panelTitle strong {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.panelActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.panelBody {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 20px 32px;
+}
+@media (max-width: 760px) {
+  .panel {
+    width: 100vw !important;
+  }
+  .panelResizer {
+    display: none;
+  }
+}
+/* Inline panel: the same anatomy inside a layout slot the owner sizes. */
+.panelInline {
+  position: static;
+  z-index: auto;
+  width: 100%;
+  height: 100%;
+  background: var(--a13n-surface);
+  box-shadow: none;
+}
+.panelInline .panelResizer {
+  left: 0;
+  transform: translateX(-50%);
+  width: 13px;
+}
+.panelInline .panelResizer::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--a13n-border-soft);
+}
+.panelInline .panelResizer:hover,
+.panelInline .panelResizer:active {
+  background: transparent;
+}
+.panelInline .panelResizer:hover::after,
+.panelInline .panelResizer:focus-visible::after {
+  width: 2px;
+  background: color-mix(in srgb, var(--a13n-text) 18%, transparent);
+}
+@media (max-width: 760px) {
+  .panelInline {
+    width: 100% !important;
+  }
+}
+
+@keyframes panel-enter {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .panel:not(.panelInline) {
+    animation: panel-enter 160ms ease-out;
+  }
+}
+.panelTitle:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
+.sectionTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sectionTitleActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-block: -2px;
+}
+.sectionTitleLink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  color: var(--a13n-secondary);
+}
+.sectionTitleLink:hover {
+  color: var(--a13n-text);
+  background: var(--a13n-hover);
+}
+.sectionTitleLink:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: 2px;
+}

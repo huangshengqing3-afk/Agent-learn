@@ -1,0 +1,233 @@
+.closedStage,
+.openStage {
+  display: block;
+  position: relative;
+  pointer-events: none;
+  --rail: 10%;
+  --orbit-light: var(--case-view, 0.52);
+  --reflection: calc(
+    var(--orbit-light) * 0.75 + var(--inspection-light, var(--orbit-light)) * 0.25
+  );
+}
+.closedStage {
+  width: 100%;
+  height: 100%;
+}
+.openStage {
+  width: min(100%, 78svh);
+  aspect-ratio: 1.94;
+  margin: 12px auto;
+  perspective: 1100px;
+}
+.box {
+  display: block;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+}
+.tray,
+.lid {
+  position: absolute;
+  border: 0;
+  border-radius: 2%;
+}
+.tray {
+  inset: 0;
+  box-shadow:
+    1px 2px 1px #66707540,
+    1px 5px 9px -5px #2c36385c;
+}
+.tray::before,
+.lid::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.tray::before {
+  backdrop-filter: var(--tray-optics);
+}
+.trayContents {
+  position: absolute;
+  inset: 0;
+  filter: var(--tray-optics);
+}
+.traySurface,
+.lidSurface {
+  position: absolute;
+  inset: 0;
+  background-size: 100% 100%;
+  pointer-events: none;
+}
+.traySurface::before,
+.lidSurface::before,
+.traySurface::after,
+.lidSurface::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-size: 100% 100%;
+}
+.traySurface::before,
+.lidSurface::before {
+  opacity: calc(1 - var(--reflection));
+}
+.traySurface::after,
+.lidSurface::after {
+  opacity: var(--reflection);
+}
+.traySurface::before {
+  background-image: var(--tray-left);
+}
+.traySurface::after {
+  background-image: var(--tray-right);
+}
+.lidSurface::before {
+  background-image: var(--lid-left);
+}
+.lidSurface::after {
+  background-image: var(--lid-right);
+}
+.disc {
+  position: absolute;
+  width: 85%;
+  aspect-ratio: 1;
+  top: 50%;
+  left: 54.5%;
+  translate: -50% -50%;
+  border-radius: 50%;
+  border: 1px solid #6c727a85;
+  background:
+    radial-gradient(
+      circle,
+      transparent 62%,
+      #fff6 64%,
+      #6e758350 66%,
+      #fffc 68%,
+      #c4cace 70%
+    ),
+    repeating-radial-gradient(circle, transparent 0 2px, #5258600c 2px 3px),
+    conic-gradient(
+      from 30deg,
+      #b4bec2,
+      #ebedec 13%,
+      #a8b9c1 21%,
+      #c2cfc6 27%,
+      #f1eddd 31%,
+      #c1bfc8 36%,
+      #8e9ca4 43%,
+      #ecf1f0 53%,
+      #b9c8cd 60%,
+      #ede5db 69%,
+      #b9afc3 74%,
+      #c1cbd2 79%,
+      #eef1ee 86%,
+      #b4bec2
+    );
+  box-shadow:
+    inset 0 0 0 1px #ffffffe0,
+    0 1px 2px #55616975;
+}
+.hub {
+  position: absolute;
+  inset: 36%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    #bdc6c7 0 16%,
+    #707e85 18%,
+    #ffffffb8 20% 25%,
+    #d7ddd8b3 27% 41%,
+    #71858a 43%,
+    #e6edeb 46% 54%,
+    color-mix(in srgb, var(--disc-ink) 33%, #b6b5b1) 58% 66%,
+    #ffffff9e 68%,
+    #c5cace 70%
+  );
+}
+.wall {
+  position: absolute;
+  inset: 1% auto 1% 0;
+  width: 5%;
+  transform: rotateY(-90deg);
+  transform-origin: left;
+  background: linear-gradient(
+    90deg,
+    #647679a3,
+    #eaf7f966 17%,
+    #ffffff26 40%,
+    #54656566 76%,
+    #fff 90%,
+    #91a3a466
+  );
+}
+.lid {
+  inset: 1% 1% 1% var(--rail);
+  transform-origin: 0 50%;
+  transform: translateZ(2px);
+  transform-style: preserve-3d;
+}
+.lid::before {
+  backdrop-filter: var(--lid-optics);
+}
+.lidSurface {
+  transform: translateZ(1px);
+  border-radius: inherit;
+  background: linear-gradient(
+    116deg,
+    transparent 22%,
+    #ffffff05 25%,
+    #ffffff10 33%,
+    #ffffff05 34%,
+    transparent 41%
+  );
+  background-size: 180% 100%;
+  background-position: calc(var(--reflection) * 100%) center;
+}
+.booklet,
+.insideBooklet {
+  position: absolute;
+  inset: 0;
+  padding-block: 3.5%;
+  display: flex;
+  justify-content: center;
+  backface-visibility: hidden;
+  filter: var(--lid-optics);
+}
+.booklet img,
+.insideBooklet img {
+  display: block;
+  height: 100%;
+  max-width: 94%;
+  width: auto;
+  object-fit: contain;
+  box-shadow:
+    0 0 0 1px #23353838,
+    1px 1px 2px #23333836;
+}
+.insideBooklet {
+  transform: rotateY(180deg) translateZ(0.5px);
+}
+.openStage .box {
+  width: 52%;
+  margin-left: auto;
+}
+.openStage .lid {
+  transform: translateZ(2px) rotateY(-165deg);
+  animation: openJewelCase 650ms cubic-bezier(0.19, 0.72, 0.25, 1) both;
+}
+@keyframes openJewelCase {
+  from {
+    transform: translateZ(2px) rotateY(0deg);
+  }
+  to {
+    transform: translateZ(2px) rotateY(-165deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .openStage .lid {
+    animation: none;
+  }
+}

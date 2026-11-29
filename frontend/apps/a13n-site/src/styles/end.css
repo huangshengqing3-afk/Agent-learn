@@ -1,0 +1,8 @@
+/* ---- the end: the start's lines again, a screen of their own ---- */
+.end {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: calc(100svh - 92px);
+  padding: clamp(120px, 15vw, 210px) 0 clamp(48px, 6vw, 80px);
+}

@@ -1,0 +1,1050 @@
+"""The fenced lifecycle of managed environments: at most one outstanding external operation per instance.
+
+An operation begins under the environment row lock: the status names it, `generation` advances and a durable
+`operation_id` exists before any I/O. A dispatcher claims it with a token and expiry, calls the provider with
+no database session held, and publishes only if generation, operation and claim still match, so a late result
+never overwrites a newer operation. An expired claim lets the next dispatcher continue the *same* operation:
+Provider management calls reconcile the explicit target (create looks up its correlation identity before
+allocation; start, stop and destroy act on saved state), so continuing never issues conflicting work. Errors
+stay on the phase with the same operation ID, and maintenance revisits it at its fixed interval.
+
+Reaching `ready` schedules the first renewal of a sandbox whose type expires it unless renewed (`renewal`), and
+beginning any operation ends renewal.
+"""
+
+import hmac
+import secrets
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from typing import Literal
+
+import anyio
+from a13n_harness.environment.errors import (
+    EnvironmentProviderError,
+    EnvironmentProviderErrorCategory,
+    EnvironmentProviderOutcomeCertainty,
+)
+from a13n_harness.environment.models import EnvironmentError as OperationError
+from a13n_harness.environment.models import EnvironmentState
+from a13n_logging import exception_details, get_logger
+from pydantic import ValidationError
+from sqlalchemy import ColumnElement, SQLColumnExpression, exists, func, or_, select, text, true
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from a13n_service.infra.audit import record
+from a13n_service.infra.crypto import secret_hash
+from a13n_service.infra.db import advisory_lock, after_commit, lock, now, transaction
+from a13n_service.infra.errors import ServiceError, conflict
+from a13n_service.infra.ids import new_object_id
+from a13n_service.infra.telemetry import meter
+from a13n_service.providers.environment import envd_policy
+from a13n_service.providers.environment.definition import EnvironmentManagementDefinition
+from a13n_service.providers.environment.errors import cancelled_management_failure, observed_environment_state
+from a13n_service.providers.environment.management import Completed, EnvironmentProvider, ManagementResult, Pending
+from a13n_service.providers.environment.metrics import MetricsLaunch
+from a13n_service.providers.environment.recipes.daytona import DaytonaRecipe
+from a13n_service.providers.environment.recipes.modal import ModalRecipe
+from a13n_service.resources.environment_instances.access import ENVIRONMENT_LOST, superseded
+from a13n_service.resources.environment_instances.access import require_usable_state as require_usable_state
+from a13n_service.resources.environment_instances.access import unusable as unusable
+from a13n_service.resources.environment_templates.service import read_template, resolve_template
+from a13n_service.resources.providers.service import (
+    MANUAL_CLOUDFLARE_UNSUPPORTED,
+    ResolvedProvider,
+    manual_cloudflare_provider,
+    read_provider,
+    rejection_reason,
+    resolve_provider,
+)
+from a13n_service.resources.providers.tables import EnvironmentProviderRow
+from a13n_service.runs.environments import bootstrap
+from a13n_service.runs.environments.adapters import (
+    Target,
+    close,
+    credential_version,
+    managed_target,
+    open_provider,
+    provider_identity,
+)
+from a13n_service.runs.environments.egress.storage import retire_environment
+from a13n_service.runs.environments.monitoring import launch
+from a13n_service.runs.environments.schemas import Certainty, EnvironmentFailure, Handle, MetricsApplication
+from a13n_service.runs.environments.tables import EnvironmentRow, ThreadEnvironmentRow
+from a13n_service.runs.runtime import Runtime
+from a13n_service.runs.tables import InboxEntryRow, RunRow, ToolExecutionRow
+from a13n_service.settings import PUBLISH_SECONDS
+from a13n_service.tenancy.authorize import Principal, WorkspaceScope
+
+logger = get_logger(__name__)
+
+OPERATION_DURATION = meter.create_histogram(
+    "a13n.environment.operation.duration",
+    unit="s",
+    description="Claimed operation publication age, including pending polls; not individual provider latency",
+    explicit_bucket_boundaries_advisory=(1, 5, 15, 30, 60, 300, 900, 3600, 14400),
+)
+
+type Phase = Literal["creating", "starting", "stopping", "deleting"]
+_PHASES: dict[str, Phase] = {
+    "creating": "creating",
+    "starting": "starting",
+    "stopping": "stopping",
+    "deleting": "deleting",
+}
+PHASES = frozenset(_PHASES)
+_REACHES: dict[str, str] = {"creating": "ready", "starting": "ready", "stopping": "stopped", "deleting": "deleted"}
+# Refusals that repeating the same call cannot overcome; they refuse new mounts until the cause is fixed.
+PERMANENT = frozenset(
+    {
+        EnvironmentProviderErrorCategory.INVALID,
+        EnvironmentProviderErrorCategory.UNSUPPORTED,
+        EnvironmentProviderErrorCategory.MISSING,
+        EnvironmentProviderErrorCategory.DENIED,
+        EnvironmentProviderErrorCategory.CONFLICT,
+    }
+)
+_CERTAINTY: dict[EnvironmentProviderOutcomeCertainty, Certainty] = {
+    EnvironmentProviderOutcomeCertainty.NOT_DISPATCHED: "not_dispatched",
+    EnvironmentProviderOutcomeCertainty.KNOWN: "known",
+    EnvironmentProviderOutcomeCertainty.UNKNOWN: "unknown",
+}
+
+
+def desktop_in_use(environment_id: SQLColumnExpression[str] | str) -> ColumnElement[bool]:
+    """A desktop reservation, viewer or pending handback holds this native target under any alias."""
+    from a13n_service.runs.environments.desktop.identity import TARGET_FIELDS
+    from a13n_service.runs.environments.desktop.tables import (
+        DesktopBlockedRow,
+        DesktopControlRow,
+        DesktopViewerRow,
+    )
+
+    held = aliased(EnvironmentRow)
+    candidate = aliased(EnvironmentRow)
+
+    same_target = (
+        held.handle["state"]["provider_key"].astext == candidate.handle["state"]["provider_key"].astext
+    ) & or_(
+        *(
+            (held.handle["state"]["provider_key"].astext == provider)
+            & (held.handle["state"]["state"][field].astext == candidate.handle["state"]["state"][field].astext)
+            for provider, field in TARGET_FIELDS.items()
+        )
+    )
+    holds_desktop = (
+        exists().where(DesktopControlRow.environment_id == held.id, DesktopControlRow.control != "automation")
+        | exists().where(
+            DesktopViewerRow.environment_id == held.id, DesktopViewerRow.expires_at > func.clock_timestamp()
+        )
+        # Keep the target until delivery/incorporation resolves eligibility or TTL.
+        | exists().where(
+            DesktopBlockedRow.mount["environment_id"].astext == held.id,
+            DesktopBlockedRow.suppressed.is_(False),
+            DesktopBlockedRow.expires_at > func.clock_timestamp(),
+            or_(
+                DesktopBlockedRow.entry_id.is_(None),
+                exists().where(
+                    InboxEntryRow.id == DesktopBlockedRow.entry_id,
+                    InboxEntryRow.status.in_(["pending", "assigned"]),
+                ),
+            ),
+        )
+    )
+    return exists(
+        select(held.id)
+        .join(candidate, same_target)
+        .where(candidate.id == environment_id, holds_desktop)
+        .correlate_except(held, candidate)
+    )
+
+
+def in_use(
+    environment_id: SQLColumnExpression[str] | str,
+    *,
+    excluding_run_id: str | None = None,
+    excluding_execution_id: str | None = None,
+) -> ColumnElement[bool]:
+    """An active Run/tool holds this instance, or a desktop context holds its native target."""
+    return (
+        exists().where(
+            text("runs.status IN ('accepted', 'running')"),
+            RunRow.id != excluding_run_id if excluding_run_id is not None else true(),
+            RunRow.environment_mounts.contains(
+                func.jsonb_build_array(func.jsonb_build_object("environment_id", environment_id))
+            ),
+        )
+        | exists().where(
+            ToolExecutionRow.completed_at.is_(None),
+            ToolExecutionRow.id != excluding_execution_id if excluding_execution_id is not None else true(),
+            ToolExecutionRow.environment_mounts.contains(
+                func.jsonb_build_array(func.jsonb_build_object("environment_id", environment_id))
+            ),
+        )
+        | desktop_in_use(environment_id)
+    )
+
+
+def mounted(environment_id: SQLColumnExpression[str] | str) -> ColumnElement[bool]:
+    """Whether some thread's desired mounts name the instance."""
+    return exists().where(ThreadEnvironmentRow.environment_id == environment_id)
+
+
+async def latest_replacement(session: AsyncSession, workspace_id: str, environment_id: str) -> str:
+    """Serialize with other reservations before following the unique successor links, including tombstones."""
+    await lock_reservations(session, workspace_id)
+    chain = select(EnvironmentRow.id).where(EnvironmentRow.id == environment_id).cte("chain", recursive=True)
+    chain = chain.union_all(select(EnvironmentRow.id).join(chain, EnvironmentRow.replaces_environment_id == chain.c.id))
+    return (await session.scalars(select(chain.c.id).where(~superseded(chain.c.id)))).one()
+
+
+async def begin(session: AsyncSession, environment: EnvironmentRow, phase: Phase) -> None:
+    """Start a new operation. The caller holds the row lock and has proved the previous one can no longer act."""
+    if phase in {"creating", "starting"} and environment.handle is not None:
+        handle = Handle.model_validate(environment.handle)
+        if handle.recipe.get("envd_management") == "managed":
+            environment.handle = handle.model_copy(
+                update={
+                    "envd_target_version": handle.envd_target_version
+                    or envd_policy.selected_version(handle.envd_version)
+                }
+            ).model_dump(mode="json")
+    environment.status = phase
+    environment.generation += 1
+    environment.operation_id = new_object_id("envoper")
+    current = await now(session)
+    environment.operation_started_at = current
+    if phase in {"creating", "starting"} and environment.reclamation is not None:
+        environment.preparation_deadline = current + timedelta(seconds=environment.reclamation["preparation_seconds"])
+        environment.preparation_failed_at = None
+    environment.operation_deadline = environment.next_operation_at = None
+    environment.operation_unsettled = False
+    environment.lease_owner = environment.lease_token_hash = environment.lease_expires_at = None
+    environment.failure = environment.renew_at = environment.expires_at = None
+
+
+def supports(definition: EnvironmentManagementDefinition, phase: Literal["stopping", "deleting"]) -> bool:
+    """Whether the type can take its instances through `phase`; an instance begun in any other would stick in it."""
+    return definition.supports_stop if phase == "stopping" else definition.supports_destroy
+
+
+def settled(environment: EnvironmentRow) -> bool:
+    """Whether the outstanding operation provably can no longer take effect, so a different one may replace it:
+    nobody holds or silently lost its claim, and its last call did not end with an unknown outcome."""
+    failure = environment.failure
+    return (
+        environment.lease_owner is None
+        and not environment.operation_unsettled
+        and (failure is None or failure["certainty"] != "unknown")
+    )
+
+
+def settled_clause() -> ColumnElement[bool]:
+    """SQL form of `settled` for maintenance candidate selection before its bounded batch."""
+    return (
+        EnvironmentRow.lease_owner.is_(None)
+        & EnvironmentRow.operation_unsettled.is_(False)
+        & or_(EnvironmentRow.failure.is_(None), EnvironmentRow.failure["certainty"].astext != "unknown")
+    )
+
+
+async def lock_reservations(session: AsyncSession, workspace_id: str) -> None:
+    """The workspace's reservation lock. It serializes reservations, so concurrent ones cannot pass the managed
+    count together or choose different successors. No transaction that locks an instance exclusively reserves, so
+    new use, which share-locks instances, may reserve before or after locking them without a cycle."""
+    await advisory_lock(session, "environments", workspace_id)
+
+
+async def reserve(
+    session: AsyncSession,
+    principal: Principal,
+    scope: WorkspaceScope,
+    template_id: str,
+    *,
+    limit: int,
+    name: str | None = None,
+    replaces: EnvironmentRow | None = None,
+) -> EnvironmentRow:
+    """A new workspace-managed instance in `reserved`, from an enabled template of an enabled provider the principal
+    may run. A replacement takes the slot of the locked, confirmed-lost end of its chain. Other reservations
+    need a free slot. Nothing external exists until create is dispatched."""
+    template = await resolve_template(session, principal, scope, template_id)
+    await resolve_provider(session, principal, EnvironmentProviderRow, scope, template.provider_id)
+    await lock_reservations(session, scope.workspace_id)
+    # A confirmed loss still holds a slot. Idle deletion has already returned its slot to the workspace.
+    if replaces is None or replaces.status == "deleted":
+        held = await session.scalar(
+            select(func.count())
+            .select_from(EnvironmentRow)
+            .where(
+                EnvironmentRow.workspace_id == scope.workspace_id,
+                EnvironmentRow.template_id.is_not(None),
+                EnvironmentRow.status != "deleted",
+                ~superseded(EnvironmentRow.id),
+                ~manual_cloudflare_provider(EnvironmentRow.provider_id),
+            )
+        )
+        if (held or 0) >= limit:
+            raise conflict("workspace", scope.workspace_id, "environment_limit", limit=limit)
+    environment = EnvironmentRow(
+        id=new_object_id("env"),
+        replaces_environment_id=replaces.id if replaces is not None else None,
+        organization_id=template.organization_id,
+        workspace_id=template.workspace_id,
+        provider_id=template.provider_id,
+        template_id=template.id,
+        name=name or template.name,
+        generation=0,
+        status="reserved",
+        reclamation=None
+        if template.config.reclamation is None
+        else template.config.reclamation.model_dump(mode="json"),
+        created_by_id=principal.id,
+    )
+    session.add(environment)
+    await session.flush()
+    return environment
+
+
+@dataclass(frozen=True, slots=True)
+class Fault:
+    """A refused or failed call, before publication binds it to its operation."""
+
+    code: str
+    message: str
+    certainty: Certainty
+    permanent: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Operation:
+    """One claimed dispatch of an instance's outstanding operation."""
+
+    environment_id: str
+    phase: Phase
+    generation: int
+    operation_id: str
+    token: str = field(repr=False)
+    target: Target
+    # An earlier dispatch may have taken effect, so failing before this one dispatches settles nothing.
+    unresolved: bool
+    seconds: float
+    # The provider credential's version now, and whether it changed since that credential last reached the instance.
+    credential_version: str | None
+    credential_changed: bool
+    envd_version: str | None = None
+    metrics: MetricsLaunch | None = field(default=None, repr=False)
+    e2b_desktop_template: str | None = None
+    modal_desktop_image: str | None = None
+    daytona_desktop_snapshot: str | None = None
+    vercel_desktop_snapshot: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    state: EnvironmentState | None
+    fault: Fault | None = None
+    pending: bool = False
+    retry_after_seconds: float = 2
+    settled: bool = True
+
+
+# A confirmed loss is permanent for this instance ID.
+LOST = Fault(
+    ENVIRONMENT_LOST,
+    "The sandbox no longer exists at its provider",
+    "known",
+    permanent=True,
+)
+# The provider no longer shows the instance, but a credential written since it last did may belong to another account.
+UNSEEN = Fault(
+    "provider_credential_changed",
+    "The provider's credential changed since it last reached this sandbox, and the new one does not see it",
+    "known",
+)
+
+
+def confirmed_loss(environment: EnvironmentRow) -> bool:
+    failure = environment.failure
+    return (
+        settled(environment)
+        and environment.template_id is not None
+        and environment.owner_principal_id is None
+        and environment.status not in {"deleting", "deleted"}
+        and failure is not None
+        and failure["code"] == LOST.code
+        and failure["certainty"] == "known"
+        and failure["permanent"]
+    )
+
+
+def lost(credential_changed: bool) -> Fault:
+    """What a provider that no longer shows the instance proves: that it is lost, unless its credential changed."""
+    return UNSEEN if credential_changed else LOST
+
+
+def reached_with(handle: Handle, provider: ResolvedProvider) -> tuple[str | None, bool]:
+    """The provider credential's version, and whether it changed since a credential last reached the instance."""
+    version = credential_version(provider)
+    return version, handle.credential_version not in {None, version}
+
+
+def record_failure(environment: EnvironmentRow, fault: Fault, at: datetime, *, unresolved: bool) -> None:
+    certainty: Certainty = "unknown" if unresolved and fault.certainty == "not_dispatched" else fault.certainty
+    if certainty == "known":
+        environment.operation_unsettled = False
+    environment.failure = EnvironmentFailure(
+        code=fault.code,
+        message=fault.message,
+        certainty=certainty,
+        # An unknown outcome is never final: the same operation can still confirm it.
+        permanent=fault.permanent and certainty != "unknown",
+        operation_id=environment.operation_id,
+        at=at,
+    ).model_dump(mode="json")
+    if environment.reclamation is not None and environment.status in {"creating", "starting"}:
+        if (
+            fault.permanent
+            and certainty != "unknown"
+            and environment.preparation_failed_at is None
+            and environment.last_used_at is None
+        ):
+            environment.preparation_failed_at = at
+
+
+def preparation_expired(environment: EnvironmentRow, current: datetime) -> bool:
+    """A preparation deadline refuses publication but never settles an ambiguous native operation."""
+    if (
+        environment.status not in {"creating", "starting"}
+        or environment.preparation_deadline is None
+        or environment.preparation_deadline > current
+    ):
+        return False
+    if settled(environment):
+        if environment.preparation_failed_at is None:
+            record_failure(
+                environment,
+                Fault(
+                    "environment_preparation_timeout",
+                    "The environment did not become ready before its preparation deadline",
+                    "known",
+                    permanent=True,
+                ),
+                current,
+                unresolved=False,
+            )
+        return True
+    return False
+
+
+async def _refusal(
+    session: AsyncSession, runtime: Runtime, environment: EnvironmentRow, provider: ResolvedProvider
+) -> Fault | None:
+    """Why this dispatch may not proceed, if it may not; the first one freezes what the instance is built from."""
+    assert environment.template_id is not None
+    try:
+        identity = provider_identity(runtime.registry, provider)
+    except ServiceError as error:
+        return Fault("environment_provider_unavailable", error.message, "not_dispatched", permanent=True)
+    if environment.status in {"creating", "starting"} and not provider.enabled:
+        return Fault("environment_provider_disabled", "The environment provider is disabled", "not_dispatched", True)
+    if environment.handle is None:
+        template = await read_template(session, environment.template_id)
+        if not template.enabled:
+            return Fault("environment_template_disabled", "The template is disabled", "not_dispatched", True)
+        if template.provider_id != environment.provider_id:
+            # The recipe is the new provider's; the reservation's provider cannot build it.
+            message = "The template moved to another provider after this reservation; reserve a new environment"
+            return Fault("environment_template_moved", message, "not_dispatched", permanent=True)
+        definition = runtime.registry.get("environment", provider.type)
+        # Freeze effective defaults too: rebuilding an adapter after an upgrade must use the same recipe.
+        try:
+            recipe = definition.validate_environment(template.config.recipe)
+            if environment.status == "creating":
+                await launch.freeze(
+                    session,
+                    runtime.keys,
+                    environment,
+                    supported=definition.metrics_launch is not None and definition.metrics_launch(recipe),
+                )
+        except (EnvironmentProviderError, ServiceError) as error:
+            return fault_of(error, dispatched=False)
+        preparation = None
+        if provider.type == "e2b" and getattr(recipe, "template", None) == "auto":
+            from a13n_service.runs.environments.e2b_templates import bind
+
+            try:
+                preparation = await bind(runtime, session, environment, provider)
+            except (EnvironmentProviderError, ServiceError) as error:
+                return fault_of(error, dispatched=False)
+        modal_preparation = None
+        if isinstance(recipe, ModalRecipe) and recipe.image == "auto":
+            from a13n_service.runs.environments.modal_images import bind
+
+            try:
+                modal_preparation = await bind(
+                    runtime,
+                    session,
+                    environment,
+                    provider,
+                    profile="desktop" if recipe.desktop else "headless",
+                    base_image=recipe.base_image,
+                )
+            except (EnvironmentProviderError, ServiceError) as error:
+                return fault_of(error, dispatched=False)
+        daytona_preparation = None
+        if isinstance(recipe, DaytonaRecipe) and recipe.snapshot == "auto":
+            from a13n_service.runs.environments.daytona_snapshots import bind
+
+            try:
+                daytona_preparation = await bind(
+                    runtime,
+                    session,
+                    environment,
+                    provider,
+                    profile="desktop" if recipe.desktop else "headless",
+                    base_image=recipe.base_image,
+                )
+            except (EnvironmentProviderError, ServiceError) as error:
+                return fault_of(error, dispatched=False)
+        # New Vercel automatic recipes prepare their final persistent target.
+        # Saved snapshot-build handles below remain readable for reconciliation/cleanup.
+        vercel_preparation = None
+        from a13n_service.runs.environments import outbound
+
+        try:
+            binding = outbound.freeze(runtime, environment) if getattr(recipe, "execution", None) == "envd_ws" else None
+        except ServiceError as error:
+            return fault_of(error, dispatched=False)
+        if provider.type == "kubernetes":
+            bootstrap.freeze(runtime.keys, environment)
+        environment.handle = Handle(
+            recipe=recipe.model_dump(mode="json"),
+            envd_target_version=envd_policy.selected_version(None) if envd_policy.managed(recipe) else None,
+            outbound=binding,
+            e2b_desktop_template=preparation,
+            modal_desktop_image=modal_preparation,
+            daytona_desktop_snapshot=daytona_preparation,
+            vercel_desktop_snapshot=vercel_preparation,
+        ).model_dump(mode="json")
+        environment.provider_identity = identity
+    elif environment.provider_identity != identity:
+        message = "The provider now points at another account or endpoint; restore it or delete this environment"
+        return Fault("provider_identity_changed", message, "not_dispatched", permanent=True)
+    return None
+
+
+async def claim(runtime: Runtime, environment_id: str, *, owner: str) -> Operation | None:
+    """Claim the outstanding operation unless nobody needs to or someone else holds it."""
+    async with transaction(runtime.storage) as session:
+        environment = await lock(session, EnvironmentRow, environment_id)
+        return await claim_locked(runtime, session, environment, owner=owner)
+
+
+async def claim_locked(
+    runtime: Runtime,
+    session: AsyncSession,
+    environment: EnvironmentRow | None,
+    *,
+    owner: str,
+    provider: ResolvedProvider | None = None,
+) -> Operation | None:
+    """Claim under the caller's row lock, allowing begin and first claim to commit together."""
+    seconds = runtime.settings.environments.operation_seconds
+    phase = None if environment is None else _PHASES.get(environment.status)
+    if environment is None or phase is None or environment.operation_id is None:
+        return None
+    current = await now(session)
+    if environment.next_operation_at is not None and environment.next_operation_at > current:
+        return None
+    if environment.lease_expires_at is not None and environment.lease_expires_at > current:
+        return None
+    if phase == "starting" and confirmed_loss(environment):
+        # Older instances can lack failed-retention settings. Retire a settled lost start through the
+        # same preparation-failure path so maintenance never dispatches it against the old handle again.
+        environment.preparation_failed_at = environment.preparation_failed_at or current
+        return None
+    if preparation_expired(environment, current):
+        return None
+    if environment.preparation_failed_at is not None and phase in {"creating", "starting"} and settled(environment):
+        return None
+    assert environment.provider_id is not None, "only managed instances have operations"
+    failure = environment.failure or {}
+    if failure.get("code") == MANUAL_CLOUDFLARE_UNSUPPORTED:
+        return None
+    unresolved = not settled(environment)
+    if (
+        phase in {"creating", "starting"}
+        and failure.get("code") in {"envd_upgrade_failed", "envd_startup_failed"}
+        and not unresolved
+    ):
+        # A terminal guest attempt needs an explicit new operation ID to retry.
+        return None
+    if phase == "creating" and failure.get("permanent") and settled(environment) and environment.handle:
+        handle = Handle.model_validate(environment.handle)
+        if environment.provider_identity:
+            provider_type = environment.provider_identity.get("type")
+            if (
+                provider_type == "sprites"
+                or (provider_type == "e2b" and handle.recipe.get("preparation") == "headless")
+            ) and handle.recipe.get("execution") in {"envd_http", "envd_ws"}:
+                return None
+            if (
+                provider_type == "vercel"
+                and handle.recipe.get("execution") in {"envd_http", "envd_ws"}
+                and handle.recipe.get("snapshot") in {None, "auto"}
+                and not handle.vercel_desktop_snapshot
+            ):
+                # Keep an actionable terminal preparation error until explicit retry/deletion.
+                return None
+        if handle.recipe.get("template") == "auto" and handle.e2b_desktop_template:
+            from a13n_service.runs.environments.e2b_templates import E2BDesktopTemplateRow
+
+            build = await session.get(E2BDesktopTemplateRow, handle.e2b_desktop_template)
+            if build is not None and build.phase == "failed":
+                # Preserve the original actionable failure until explicit retry. Cleanup still advances.
+                return None
+        if handle.recipe.get("image") == "auto" and handle.modal_desktop_image:
+            from a13n_service.runs.environments.modal_images import ModalDesktopImageRow
+
+            build = await session.get(ModalDesktopImageRow, handle.modal_desktop_image)
+            if build is not None and build.phase == "failed":
+                return None
+        if handle.recipe.get("snapshot") == "auto" and handle.daytona_desktop_snapshot:
+            from a13n_service.runs.environments.daytona_snapshots import DaytonaDesktopSnapshotRow
+
+            build = await session.get(DaytonaDesktopSnapshotRow, handle.daytona_desktop_snapshot)
+            if build is not None and build.phase == "failed":
+                return None
+        if handle.vercel_desktop_snapshot and handle.recipe.get("snapshot") != "auto":
+            # A known startup rejection needs an explicit retry, not repeated allocations.
+            return None
+        if handle.recipe.get("snapshot") == "auto" and handle.vercel_desktop_snapshot:
+            from a13n_service.runs.environments.vercel_snapshots import VercelDesktopSnapshotRow
+
+            build = await session.get(VercelDesktopSnapshotRow, handle.vercel_desktop_snapshot)
+            if build is not None and build.phase == "failed":
+                return None
+    # Maintenance acts for no principal and must still stop and destroy instances of a disabled provider.
+    try:
+        if provider is None:
+            provider = await read_provider(session, EnvironmentProviderRow, environment.provider_id)
+    except ServiceError as error:
+        if error.details.get("reason") != MANUAL_CLOUDFLARE_UNSUPPORTED:
+            raise
+        fault = Fault(MANUAL_CLOUDFLARE_UNSUPPORTED, error.message, "not_dispatched", permanent=True)
+    else:
+        fault = await _refusal(session, runtime, environment, provider)
+    if fault is not None:
+        environment.lease_owner = environment.lease_token_hash = environment.lease_expires_at = None
+        record_failure(environment, fault, current, unresolved=unresolved)
+        return None
+    assert provider is not None
+    token = secrets.token_urlsafe(32)
+    environment.lease_owner, environment.lease_token_hash = owner, secret_hash(token)
+    deadline = current + timedelta(seconds=seconds)
+    environment.operation_deadline = deadline
+    environment.lease_expires_at = deadline + timedelta(seconds=PUBLISH_SECONDS)
+    handle = Handle.model_validate(environment.handle)
+    version, changed = reached_with(handle, provider)
+    from a13n_service.runs.environments import outbound
+
+    return Operation(
+        environment_id=environment.id,
+        phase=phase,
+        generation=environment.generation,
+        operation_id=environment.operation_id,
+        token=token,
+        target=replace(
+            managed_target(runtime.keys, environment, provider, handle),
+            websocket=outbound.restore(runtime, environment, handle.outbound)
+            if handle.outbound and phase in {"creating", "starting"}
+            else None,
+        ),
+        unresolved=unresolved,
+        seconds=seconds,
+        credential_version=version,
+        credential_changed=changed,
+        metrics=launch.restore(runtime.keys, environment) if phase == "creating" else None,
+        envd_version=handle.envd_target_version if phase in {"creating", "starting"} else None,
+        e2b_desktop_template=handle.e2b_desktop_template,
+        modal_desktop_image=handle.modal_desktop_image,
+        daytona_desktop_snapshot=handle.daytona_desktop_snapshot,
+        vercel_desktop_snapshot=handle.vercel_desktop_snapshot,
+    )
+
+
+async def _call(provider: EnvironmentProvider, operation: Operation) -> ManagementResult:
+    target = operation.target
+    match operation.phase:
+        case "creating":
+            return await provider.create(
+                dict(target.recipe),
+                environment_id=target.environment_id,
+                operation_id=operation.operation_id,
+                state=target.state,
+                **({"metrics": operation.metrics} if operation.metrics is not None else {}),
+            )
+        case "starting":
+            return await provider.start(
+                dict(target.recipe),
+                environment_id=target.environment_id,
+                operation_id=operation.operation_id,
+                state=target.state,
+            )
+        case "stopping":
+            return await provider.stop(
+                dict(target.recipe),
+                environment_id=target.environment_id,
+                operation_id=operation.operation_id,
+                state=target.state,
+            )
+        case "deleting":
+            return await provider.destroy(
+                dict(target.recipe),
+                environment_id=target.environment_id,
+                operation_id=operation.operation_id,
+                state=target.state,
+            )
+
+
+def public_message(error: EnvironmentProviderError) -> str:
+    """The safe message with the Provider and its code and, when a schema refused the input, the fields and the
+    schema's reasons, never the input or upstream text."""
+    origin = ", ".join(part for part in (error.context.provider_key, error.code) if part)
+    message = f"{error.safe_projection().message.removesuffix('.')} ({origin})"
+    if isinstance(error.__cause__, ValidationError):
+        return f"{message}: {rejection_reason(error.__cause__)}."
+    return f"{message}."
+
+
+def fault_of(error: Exception, *, dispatched: bool) -> Fault:
+    if isinstance(error, TimeoutError) and (failure := cancelled_management_failure(error)) is not None:
+        error = failure
+    if isinstance(error, EnvironmentProviderError):
+        certainty = _CERTAINTY[error.certainty]
+        permanent = certainty != "unknown" and error.category in PERMANENT
+        return Fault(error.code, public_message(error), certainty, permanent)
+    if isinstance(error, ServiceError):
+        return Fault("environment_provider_unavailable", error.message, "not_dispatched", permanent=True)
+    certainty: Certainty = "unknown" if dispatched else "not_dispatched"
+    if isinstance(error, TimeoutError):
+        return Fault("environment_operation_timeout", "The provider did not answer before the deadline", certainty)
+    code = error.code if isinstance(error, OperationError) else "environment_operation_failed"
+    return Fault(code, "The provider operation failed", certainty)
+
+
+async def perform(runtime: Runtime, operation: Operation) -> Outcome:
+    """One bounded provider call for the claimed phase, with no database session held."""
+    provider: EnvironmentProvider | None = None
+    dispatched = False
+    try:
+        with anyio.fail_after(operation.seconds):
+            if operation.e2b_desktop_template is not None and operation.target.recipe.get("template") == "auto":
+                if operation.phase == "deleting":
+                    # Preparation never allocated a sandbox. Its private base remains a reusable account asset.
+                    return Outcome(None)
+                if operation.phase == "creating":
+                    from a13n_service.runs.environments.e2b_templates import prepare
+
+                    assert isinstance(operation.target.account, ResolvedProvider)
+                    template = await prepare(runtime, operation.e2b_desktop_template, operation.target.account)
+                    if template is None:
+                        return Outcome(None, pending=True)
+                    operation = await _pin_e2b_template(runtime, operation, template)
+            if operation.modal_desktop_image is not None and operation.target.recipe.get("image") == "auto":
+                if operation.phase == "deleting":
+                    return Outcome(None)
+                if operation.phase == "creating":
+                    from a13n_service.runs.environments.modal_images import prepare
+
+                    assert isinstance(operation.target.account, ResolvedProvider)
+                    image = await prepare(runtime, operation.modal_desktop_image, operation.target.account)
+                    if image is None:
+                        return Outcome(None, pending=True)
+                    await _pin_modal_image(runtime, operation, image)
+                    # Persist first; the next claim gets a full operation deadline for sandbox startup.
+                    return Outcome(None, pending=True)
+            if operation.daytona_desktop_snapshot is not None and operation.target.recipe.get("snapshot") == "auto":
+                if operation.phase == "deleting":
+                    return Outcome(None)
+                if operation.phase == "creating":
+                    from a13n_service.runs.environments.daytona_snapshots import prepare
+
+                    assert isinstance(operation.target.account, ResolvedProvider)
+                    snapshot = await prepare(runtime, operation.daytona_desktop_snapshot, operation.target.account)
+                    if snapshot is None:
+                        return Outcome(None, pending=True)
+                    await _pin_daytona_snapshot(runtime, operation, snapshot)
+                    # Persist first; the next claim gets a full operation deadline for sandbox startup.
+                    return Outcome(None, pending=True)
+            if operation.vercel_desktop_snapshot is not None and operation.target.recipe.get("snapshot") == "auto":
+                if operation.phase == "deleting":
+                    from a13n_service.runs.environments.vercel_snapshots import cancel
+
+                    assert isinstance(operation.target.account, ResolvedProvider)
+                    done = await cancel(
+                        runtime, operation.vercel_desktop_snapshot, operation.target.account, operation.environment_id
+                    )
+                    return Outcome(None, pending=not done)
+                if operation.phase == "creating":
+                    from a13n_service.runs.environments.vercel_snapshots import prepare
+
+                    assert isinstance(operation.target.account, ResolvedProvider)
+                    snapshot = await prepare(runtime, operation.vercel_desktop_snapshot, operation.target.account)
+                    if snapshot is None:
+                        return Outcome(None, pending=True)
+                    await _pin_vercel_snapshot(runtime, operation, snapshot)
+                    # Persist first; the next claim gets a full operation deadline for sandbox startup.
+                    return Outcome(None, pending=True)
+            if operation.metrics is not None:
+                endpoint = operation.metrics.environment.get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+                if endpoint is not None:
+                    await runtime.endpoint_policy.validate(endpoint)
+            provider = await open_provider(runtime, operation.target)
+            if operation.envd_version is not None:
+                provider.configure_envd_version(operation.envd_version)
+            dispatched = True
+            result = await _call(provider, operation)
+            if isinstance(result, Pending):
+                return Outcome(
+                    result.state, pending=True, retry_after_seconds=result.retry_after_seconds, settled=result.settled
+                )
+            return Outcome(result.state if isinstance(result, Completed) else result)
+    except Exception as error:
+        if (
+            operation.phase == "creating"
+            and isinstance(error, EnvironmentProviderError)
+            and error.context.provider_key == "sprites"
+            and error.code == "sprites_desktop_pending"
+        ):
+            return Outcome(observed_environment_state(error, operation.target.state), pending=True)
+        logger.warning(
+            "Environment operation failed",
+            extra={
+                "environment_id": operation.environment_id,
+                "operation_id": operation.operation_id,
+                "phase": operation.phase,
+                "exception_details": exception_details(error),
+            },
+        )
+        # A known target stays recorded even when a later step failed, so the next dispatcher can recover it.
+        fault = (
+            lost(operation.credential_changed)
+            if operation.phase == "starting"
+            and isinstance(error, EnvironmentProviderError)
+            and error.category == EnvironmentProviderErrorCategory.MISSING
+            else fault_of(error, dispatched=dispatched)
+        )
+        if (
+            (operation.e2b_desktop_template is not None and operation.target.recipe.get("template") == "auto")
+            or (operation.modal_desktop_image is not None and operation.target.recipe.get("image") == "auto")
+            or (operation.daytona_desktop_snapshot is not None and operation.target.recipe.get("snapshot") == "auto")
+            or (operation.vercel_desktop_snapshot is not None and operation.target.recipe.get("snapshot") == "auto")
+        ):
+            # Build uncertainty is retained by its own ledger; no sandbox allocation was dispatched yet.
+            fault = replace(fault, certainty="not_dispatched")
+        return Outcome(observed_environment_state(error, operation.target.state), fault)
+    finally:
+        if provider is not None:
+            await close(provider)
+
+
+async def publish(runtime: Runtime, operation: Operation, outcome: Outcome) -> None:
+    """Record the call's outcome if the claim is still current; a superseded dispatcher changes nothing."""
+    async with transaction(runtime.storage) as session:
+        environment = await lock(session, EnvironmentRow, operation.environment_id)
+        if (
+            environment is None
+            or environment.generation != operation.generation
+            or environment.operation_id != operation.operation_id
+            or environment.lease_token_hash is None
+            or not hmac.compare_digest(environment.lease_token_hash, secret_hash(operation.token))
+        ):
+            return
+        current = await now(session)
+        environment.lease_owner = environment.lease_token_hash = environment.lease_expires_at = None
+        environment.operation_deadline = environment.next_operation_at = None
+        handle = Handle.model_validate(environment.handle)
+        result = "pending" if outcome.pending else "failed" if outcome.fault is not None else "completed"
+        certainty = outcome.fault.certainty if outcome.fault is not None else "none"
+        seconds = (
+            max(0, (current - environment.operation_started_at).total_seconds())
+            if environment.operation_started_at
+            else 0
+        )
+        labels = {"phase": operation.phase, "result": result, "certainty": certainty}
+
+        async def observed() -> None:
+            OPERATION_DURATION.record(seconds, labels)
+
+        after_commit(session, observed)
+        if outcome.pending:
+            environment.next_operation_at = current + timedelta(seconds=outcome.retry_after_seconds)
+            environment.operation_unsettled = not outcome.settled
+            if outcome.state is not None:
+                environment.handle = handle.model_copy(
+                    update={"state": outcome.state, "credential_version": operation.credential_version}
+                ).model_dump(mode="json")
+            environment.failure = None
+            preparation_expired(environment, current)
+            return
+        if outcome.fault is not None:
+            environment.handle = handle.model_copy(update={"state": outcome.state}).model_dump(mode="json")
+            preparing = (
+                (handle.e2b_desktop_template is not None and handle.recipe.get("template") == "auto")
+                or (handle.modal_desktop_image is not None and handle.recipe.get("image") == "auto")
+                or (handle.daytona_desktop_snapshot is not None and handle.recipe.get("snapshot") == "auto")
+                or (handle.vercel_desktop_snapshot is not None and handle.recipe.get("snapshot") == "auto")
+            )
+            fault = replace(outcome.fault, certainty="not_dispatched") if preparing else outcome.fault
+            record_failure(environment, fault, current, unresolved=operation.unresolved and not preparing)
+            preparation_expired(environment, current)
+            if fault is LOST:
+                from a13n_service.runs.environments.desktop.identity import invalidate
+
+                await invalidate(session, handle.state)
+                await retire_environment(session, environment.id)
+            return
+        environment.operation_unsettled = False
+        environment.failure = None
+        if preparation_expired(environment, current):
+            environment.handle = handle.model_copy(update={"state": outcome.state}).model_dump(mode="json")
+            return
+        reached = _REACHES[operation.phase]
+        environment.status = reached
+        environment.operation_id = environment.operation_started_at = None
+        environment.failure = None
+        if operation.phase == "creating" and environment.metrics_application is not None:
+            applied = MetricsApplication.model_validate(environment.metrics_application)
+            environment.metrics_application = applied.model_copy(update={"applied_at": current}).model_dump(mode="json")
+            environment.metrics_launch = None
+        if reached == "deleted":
+            await retire_environment(session, environment.id)
+            environment.retirement_state = None if outcome.state is None else outcome.state.model_dump(mode="json")
+            environment.handle = None
+            environment.metrics_launch = environment.envd_bootstrap = None
+        else:
+            update = {"state": outcome.state, "credential_version": operation.credential_version}
+            if reached == "ready" and operation.envd_version is not None:
+                update.update(envd_version=operation.envd_version, envd_target_version=None)
+            environment.handle = handle.model_copy(update=update).model_dump(mode="json")
+        if reached == "ready":
+            environment.last_used_at = current
+            assert environment.provider_identity is not None, "the first claim froze it"
+            if runtime.registry.get("environment", environment.provider_identity["type"]).requires_keepalive:
+                environment.renew_at = current
+        record(
+            session,
+            WorkspaceScope(environment.organization_id, environment.workspace_id),
+            actor_id=None,
+            action=f"environment.{reached}",
+            target_kind="environment",
+            target_id=environment.id,
+            details={"operation_id": operation.operation_id},
+        )
+
+
+async def _pin_e2b_template(runtime: Runtime, operation: Operation, template: str) -> Operation:
+    """Resolve the frozen preparation before allocation; later retries use this same native identity."""
+    async with transaction(runtime.storage) as session:
+        row = await lock(session, EnvironmentRow, operation.environment_id)
+        if (
+            row is None
+            or row.generation != operation.generation
+            or row.operation_id != operation.operation_id
+            or row.lease_token_hash != secret_hash(operation.token)
+            or row.status != "creating"
+        ):
+            raise conflict("environment", operation.environment_id, "operation_superseded")
+        handle = Handle.model_validate(row.handle)
+        if handle.state is not None or handle.recipe.get("template") not in {"auto", template}:
+            raise conflict("environment", row.id, "desktop_template_changed")
+        recipe = {**handle.recipe, "template": template}
+        row.handle = handle.model_copy(update={"recipe": recipe}).model_dump(mode="json")
+    return replace(operation, target=replace(operation.target, recipe=recipe))
+
+
+async def _pin_modal_image(runtime: Runtime, operation: Operation, image: str) -> Operation:
+    """Resolve the frozen preparation before allocation; later retries use this same native identity."""
+    async with transaction(runtime.storage) as session:
+        row = await lock(session, EnvironmentRow, operation.environment_id)
+        if (
+            row is None
+            or row.generation != operation.generation
+            or row.operation_id != operation.operation_id
+            or row.lease_token_hash != secret_hash(operation.token)
+            or row.status != "creating"
+        ):
+            raise conflict("environment", operation.environment_id, "operation_superseded")
+        handle = Handle.model_validate(row.handle)
+        if handle.state is not None or handle.recipe.get("image") not in {"auto", image}:
+            raise conflict("environment", row.id, "desktop_image_changed")
+        recipe = {**handle.recipe, "image": image}
+        recipe.pop("base_image", None)
+        row.handle = handle.model_copy(update={"recipe": recipe}).model_dump(mode="json")
+    return replace(operation, target=replace(operation.target, recipe=recipe))
+
+
+async def _pin_daytona_snapshot(runtime: Runtime, operation: Operation, snapshot: str) -> Operation:
+    """Resolve the frozen preparation before allocation; later retries use this same native identity."""
+    async with transaction(runtime.storage) as session:
+        row = await lock(session, EnvironmentRow, operation.environment_id)
+        if (
+            row is None
+            or row.generation != operation.generation
+            or row.operation_id != operation.operation_id
+            or row.lease_token_hash != secret_hash(operation.token)
+            or row.status != "creating"
+        ):
+            raise conflict("environment", operation.environment_id, "operation_superseded")
+        handle = Handle.model_validate(row.handle)
+        if handle.state is not None or handle.recipe.get("snapshot") not in {"auto", snapshot}:
+            raise conflict("environment", row.id, "desktop_snapshot_changed")
+        recipe = {**handle.recipe, "snapshot": snapshot}
+        recipe.pop("base_image", None)
+        row.handle = handle.model_copy(update={"recipe": recipe}).model_dump(mode="json")
+    return replace(operation, target=replace(operation.target, recipe=recipe))
+
+
+async def _pin_vercel_snapshot(runtime: Runtime, operation: Operation, snapshot: str) -> Operation:
+    """Resolve the frozen preparation before allocation; later retries use this same native identity."""
+    async with transaction(runtime.storage) as session:
+        row = await lock(session, EnvironmentRow, operation.environment_id)
+        if (
+            row is None
+            or row.generation != operation.generation
+            or row.operation_id != operation.operation_id
+            or row.lease_token_hash != secret_hash(operation.token)
+            or row.status != "creating"
+        ):
+            raise conflict("environment", operation.environment_id, "operation_superseded")
+        handle = Handle.model_validate(row.handle)
+        if handle.state is not None or handle.recipe.get("snapshot") not in {"auto", snapshot}:
+            raise conflict("environment", row.id, "desktop_snapshot_changed")
+        recipe = {**handle.recipe, "snapshot": snapshot}
+        row.handle = handle.model_copy(update={"recipe": recipe}).model_dump(mode="json")
+    return replace(operation, target=replace(operation.target, recipe=recipe))
+
+
+async def advance(runtime: Runtime, environment_id: str, *, owner: str) -> None:
+    """Dispatch the instance's outstanding operation once, unless nobody needs to or someone else is."""
+    operation = await claim(runtime, environment_id, owner=owner)
+    if operation is None:
+        return
+    await dispatch(runtime, operation)
+
+
+async def dispatch(runtime: Runtime, operation: Operation) -> None:
+    """Perform a claimed operation here and publish its fenced outcome without retaining a transaction."""
+    try:
+        outcome = await perform(runtime, operation)
+    except BaseException as error:
+        # Interrupted mid-call: the effect is unknown until the next dispatcher reconciles the same operation.
+        interrupted = Fault("environment_operation_interrupted", "The dispatcher stopped mid-call", "unknown")
+        with anyio.CancelScope(shield=True), anyio.move_on_after(PUBLISH_SECONDS):
+            await publish(
+                runtime, operation, Outcome(observed_environment_state(error, operation.target.state), interrupted)
+            )
+        raise
+    await publish(runtime, operation, outcome)

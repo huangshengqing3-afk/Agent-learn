@@ -1,0 +1,594 @@
+.home {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: clip;
+  background: #fff;
+}
+.starField {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+}
+.starField pre {
+  position: absolute;
+  margin: 0;
+  font-family: "Courier New", monospace;
+  white-space: pre;
+  user-select: none;
+}
+.starDust,
+.waterGlints {
+  inset: 0;
+  font-size: var(--dust-font);
+  line-height: var(--dust-leading);
+}
+.starDust {
+  color: #44444e;
+  opacity: 0.46;
+}
+.waterGlints {
+  color: transparent;
+  background: repeating-linear-gradient(
+    108deg,
+    #5271b9 0%,
+    #7985bc 9%,
+    #cc73a4 16%,
+    #b7a2bb 20%,
+    #5271b9 31%
+  );
+  background-size: 200% 100%;
+  background-clip: text;
+  opacity: 0.86;
+  animation: surfaceGlints 13s ease-in-out infinite alternate;
+}
+@keyframes surfaceGlints {
+  from {
+    background-position: 0% 50%;
+    transform: translate(-2px, -1px);
+  }
+  to {
+    background-position: 68% 50%;
+    transform: translate(2px, 2px);
+  }
+}
+.rippleInk {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .waterGlints {
+    animation: none;
+  }
+}
+.projectScene {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  flex: 0 1 65%;
+  min-height: 0;
+  max-height: 660px;
+}
+.asciiBackground,
+.wires {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.cableJacket {
+  opacity: 0.92;
+  transition: opacity 120ms ease-out;
+}
+.cableJacket[data-active="true"] {
+  opacity: 1;
+}
+.cablePulse {
+  pointer-events: none;
+}
+.chargeTail,
+.chargeTip {
+  opacity: 0;
+  stroke-dasharray: var(--length) 160;
+  animation: cableCurrent 1750ms linear;
+}
+.chargeTail {
+  --length: 4px;
+  --arrival-offset: -96px;
+}
+.chargeTip {
+  --length: 1px;
+  --arrival-offset: -99px;
+}
+
+/* pathLength is 100 on the same live spline used by the cable jacket. */
+@keyframes cableCurrent {
+  0% {
+    stroke-dashoffset: var(--length);
+    opacity: 0;
+  }
+  7% {
+    opacity: 1;
+  }
+  94% {
+    stroke-dashoffset: var(--arrival-offset);
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: -101px;
+    opacity: 0;
+  }
+}
+.plugFlash,
+.neuralTrace {
+  opacity: 0;
+}
+.plugFlash {
+  animation: plugContact 230ms ease-out;
+}
+@keyframes plugContact {
+  15% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+.neuralTrace {
+  stroke-dasharray: 12 110;
+  animation: neuralArrival 650ms 1660ms ease-out;
+}
+@keyframes neuralArrival {
+  0% {
+    opacity: 0;
+    stroke-dashoffset: 12;
+  }
+  25% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    stroke-dashoffset: -100;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cablePulse {
+    display: none;
+  }
+}
+.orbitBelt {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 52%;
+  touch-action: pan-y pinch-zoom;
+  cursor: grab;
+  user-select: none;
+}
+.orbitBelt[data-dragging="true"],
+.orbitBelt[data-dragging="true"] .projectCard {
+  cursor: grabbing;
+}
+.orbitArrow {
+  position: absolute;
+  top: 29%;
+  transform: translateY(-50%);
+  border: 0;
+  border-radius: 50%;
+  padding: 8px;
+  display: grid;
+  place-items: center;
+  color: #57585b;
+  background: #ffffffc9;
+  cursor: pointer;
+}
+.orbitArrow[data-side="left"] {
+  left: 1%;
+}
+.orbitArrow[data-side="right"] {
+  right: 1%;
+}
+.orbitArrow:hover {
+  background: #f1f1f0;
+}
+.projectCard {
+  position: absolute;
+  aspect-ratio: 537 / 339;
+  translate: -50% -100%;
+  transform-origin: center bottom;
+  transform: perspective(800px) rotateY(var(--yaw));
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: grab;
+}
+.projectCard::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -2px;
+  width: 4px;
+  height: 5px;
+  translate: -50% 0;
+  background: #615c51;
+  border-radius: 1px;
+}
+.newFolder {
+  display: block;
+  position: relative;
+  transform-origin: center bottom;
+  animation: newFolderPop 460ms both;
+}
+@keyframes newFolderPop {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.78);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.035);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+.cableJacket[data-growing-cable] {
+  stroke-dasharray: 100 100;
+}
+.newPlug {
+  animation: plugConnect 100ms 950ms both;
+}
+@keyframes plugConnect {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.projectCard:focus-visible {
+  outline: 2px solid var(--a13n-text);
+  outline-offset: 4px;
+}
+:global(.dark) .projectCard:focus-visible {
+  outline-color: #3e4044;
+}
+.referenceSlot {
+  min-width: 0;
+}
+.referenceFrame {
+  position: relative;
+}
+.referenceButton {
+  display: grid;
+  grid-template-rows: 94px auto;
+  width: 100%;
+  min-height: 152px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--a13n-border);
+  border-radius: 14px;
+  background: var(--a13n-elevated);
+  color: var(--a13n-text);
+  text-align: start;
+  cursor: pointer;
+  transition: border-color 150ms ease;
+}
+.referenceButton:hover:not(:disabled) {
+  border-color: var(--a13n-secondary);
+}
+.referenceImage {
+  display: grid;
+  position: relative;
+  min-width: 0;
+  place-items: center;
+  background: var(--a13n-surface);
+  color: var(--a13n-secondary);
+  transition: background-color 150ms ease;
+}
+.referenceButton:hover:not(:disabled) .referenceImage {
+  background: var(--a13n-hover);
+}
+.referenceImage img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+.referencePlus {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+}
+.referenceCaption {
+  display: grid;
+  align-content: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 11px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.referenceHint {
+  display: block;
+  overflow: hidden;
+  color: var(--a13n-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.referenceRemove {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border: 1px solid var(--a13n-border);
+  border-radius: 50%;
+  background: var(--a13n-elevated);
+  color: var(--a13n-text);
+  cursor: pointer;
+}
+.referenceRemove:hover:not(:disabled) {
+  background: var(--a13n-hover);
+}
+.referenceButton:disabled,
+.referenceRemove:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+.referenceFrame[data-filled="true"] .referenceButton:disabled {
+  opacity: 1;
+}
+.referenceError {
+  margin: 6px 0 0;
+  color: var(--a13n-danger);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.referenceButton:focus-visible,
+.referenceRemove:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .referenceButton,
+  .referenceImage {
+    transition: none;
+  }
+}
+@media (width < 800px) {
+  .projectScene {
+    flex-basis: 57%;
+    max-height: 550px;
+  }
+  .referenceButton {
+    grid-template-rows: 66px auto;
+    min-height: 118px;
+  }
+}
+
+.conversation {
+  position: relative;
+  flex: 0 0 auto;
+  width: min(100%, 1080px);
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  margin-block-start: auto;
+  margin-inline: auto;
+  padding: 0 clamp(18px, 4vw, 54px) clamp(8px, 4dvh, 32px);
+  color: #212225;
+}
+.prompt {
+  padding: clamp(8px, 1.7vh, 16px) clamp(0px, 2vw, 24px) 0;
+}
+.prompt textarea {
+  display: block;
+  width: 100%;
+  min-height: min(74px, 22dvh);
+  max-height: min(220px, 30dvh);
+  overscroll-behavior-y: contain;
+  field-sizing: content;
+  resize: none;
+  padding: 3px 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #18191c;
+  caret-color: currentColor;
+  font: inherit;
+  font-size: clamp(23px, 2.5vw, 36px);
+  line-height: 1.35;
+  letter-spacing: -0.025em;
+}
+.prompt textarea::placeholder {
+  color: #666670;
+}
+.promptActions,
+.sendActions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.promptActions {
+  justify-content: space-between;
+  margin-top: 10px;
+}
+.blankLink,
+.promptActions a {
+  font: inherit;
+  font-size: 12px;
+  color: #56575d;
+}
+.blankLink {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  padding: 5px 0;
+}
+.blankLink,
+.sendMessage {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.sendMessage {
+  position: relative;
+  zoom: 0.93;
+  padding: 9px 16px;
+  border: 0;
+  border-radius: 10px;
+  background: #19191c;
+  color: #fff;
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sendMessage:enabled {
+  background: #111114;
+  box-shadow: 0 2px 6px #20202726;
+}
+.sendMessage::after {
+  content: "";
+  position: absolute;
+  inset: auto 14px 5px;
+  height: 1px;
+  background: currentColor;
+  opacity: 0.55;
+  pointer-events: none;
+  transform: scaleX(0);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.sendMessage:enabled:focus-visible::after {
+  transform: scaleX(1);
+}
+@media (hover: hover) {
+  .sendMessage:enabled:hover::after {
+    transform: scaleX(1);
+  }
+}
+.sendMessage:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.promptActions :focus-visible {
+  outline: 2px solid #48484b;
+  outline-offset: 3px;
+}
+@media (width < 600px) {
+  .orbitArrow {
+    top: 56%;
+  }
+  .prompt {
+    padding-inline: 0;
+  }
+  .promptActions,
+  .sendActions {
+    gap: 7px;
+  }
+}
+
+.prompt[data-submitting] .sendMessage {
+  opacity: 1;
+  animation: enterCanvas 230ms ease-out both;
+}
+@keyframes enterCanvas {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  24% {
+    transform: translateX(-2px);
+    box-shadow:
+      3px 1px #47c9d9,
+      -2px -1px #dc89af;
+  }
+  54% {
+    transform: translateX(2px);
+    text-shadow: -2px 0 #91dfeb;
+  }
+  78% {
+    transform: translateX(-1px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sendMessage::after {
+    transition: none;
+  }
+  .prompt[data-submitting] .sendMessage {
+    animation: none;
+  }
+}
+
+.homeRoute {
+  height: 100%;
+  position: relative;
+  min-height: 0;
+  view-transition-name: project-surface;
+}
+.canvasStage {
+  position: absolute;
+  inset: 0;
+}
+.canvasStage[data-staging] {
+  opacity: 0;
+  pointer-events: none;
+}
+.entryError {
+  position: absolute;
+  inset: auto 1rem 1rem;
+}
+:root:has(.homeRoute)::view-transition-group(folder-photo-0),
+:root:has(.homeRoute)::view-transition-group(folder-photo-1),
+:root:has(.homeRoute)::view-transition-group(folder-photo-2) {
+  z-index: 1;
+  animation-duration: 680ms;
+  animation-timing-function: cubic-bezier(0.32, 0.02, 0.18, 1);
+}
+:root:has(.homeRoute)::view-transition-group(project-surface) {
+  animation-duration: 420ms;
+}
+
+/* Keep the gallery visible around the opening until the canvas reaches the corners. */
+:root:has(.homeRoute[data-canvas-open])::view-transition-old(project-surface) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+:root:has(.homeRoute[data-canvas-open])::view-transition-new(project-surface) {
+  mix-blend-mode: normal;
+  animation: revealCanvasFromCenter 480ms cubic-bezier(0.4, 0.05, 0.22, 1) both;
+}
+@keyframes revealCanvasFromCenter {
+  from {
+    clip-path: circle(0% at 50% 50%);
+  }
+  to {
+    clip-path: circle(72% at 50% 50%);
+  }
+}
+
+:root:has(.homeRoute[data-returning])::view-transition-group(folder-photo-0),
+:root:has(.homeRoute[data-returning])::view-transition-group(folder-photo-1),
+:root:has(.homeRoute[data-returning])::view-transition-group(folder-photo-2) {
+  animation-duration: 560ms;
+  animation-timing-function: cubic-bezier(0.22, 0.62, 0.2, 1);
+}

@@ -1,0 +1,35 @@
+/* Native scroll owners can opt in individually or across an application. */
+.a13n-scrollbar {
+  scrollbar-gutter: stable;
+}
+:where(.a13n-scrollbar, .a13n-scrollbars, .a13n-scrollbars *) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--a13n-scrollbar-thumb) transparent;
+  &:hover {
+    scrollbar-color: var(--a13n-scrollbar-thumb-hover) transparent;
+  }
+  @supports selector(::-webkit-scrollbar) {
+    &,
+    &:hover {
+      scrollbar-width: auto;
+      scrollbar-color: auto;
+    }
+    &::-webkit-scrollbar {
+      width: var(--a13n-scrollbar-size);
+      height: var(--a13n-scrollbar-size);
+    }
+    &::-webkit-scrollbar-track,
+    &::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+    &::-webkit-scrollbar-thumb {
+      min-height: 24px;
+      border-radius: 999px;
+      background: var(--a13n-scrollbar-thumb);
+    }
+    &::-webkit-scrollbar-thumb:hover,
+    &::-webkit-scrollbar-thumb:active {
+      background: var(--a13n-scrollbar-thumb-hover);
+    }
+  }
+}

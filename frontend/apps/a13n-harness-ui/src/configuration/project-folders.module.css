@@ -1,0 +1,180 @@
+.folders {
+  display: grid;
+  min-width: 0;
+  padding-block: 12px;
+  gap: 8px;
+}
+.folderHeading,
+.folder {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.folderHeading {
+  min-height: 32px;
+  justify-content: space-between;
+}
+.environmentIdentity {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 10px;
+}
+.environmentIdentity > svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  color: var(--a13n-secondary);
+}
+.environmentIdentity h4,
+.environmentIdentity p,
+.emptyFolders {
+  margin: 0;
+}
+.environmentIdentity h4 {
+  font-weight: 550;
+  color: var(--a13n-text);
+}
+.environmentIdentity p,
+.emptyFolders {
+  font-size: var(--a13n-text-sm);
+  line-height: 18px;
+  color: var(--a13n-secondary);
+}
+.emptyFolders {
+  padding-inline-start: 30px;
+}
+.folderHeading > button {
+  flex: none;
+  margin-inline-end: -6px;
+}
+.folder {
+  min-height: 44px;
+  padding-inline-start: 30px;
+}
+.folder > svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--a13n-secondary);
+}
+.folder > [data-slot="input-control"],
+.folderPath {
+  flex: 1;
+  min-width: 0;
+}
+.folder > button:last-child:not(.folderPath) {
+  color: var(--a13n-secondary);
+}
+.folderPath {
+  display: grid;
+  gap: 1px;
+  padding: 4px 6px;
+  margin-inline-start: -6px;
+  border-radius: var(--harness-radius-control);
+  text-align: start;
+}
+.folderPath:hover,
+.folderPath:focus-visible {
+  background: var(--a13n-hover);
+}
+.folderPath strong,
+.folderPath span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folderPath strong {
+  font-weight: 500;
+}
+.folderPath span {
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-xs);
+}
+.row {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+.row > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.hint {
+  margin: 0;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-body);
+}
+.browser {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--a13n-border);
+  border-radius: var(--harness-radius-control);
+  background: var(--card);
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--a13n-secondary);
+  font-size: var(--a13n-text-body);
+}
+.entries {
+  max-height: min(200px, 30dvh);
+}
+.entries [data-slot="scroll-area-content"] {
+  display: grid;
+  gap: 4px;
+}
+.entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--harness-control-height, 32px);
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--a13n-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.entry:hover {
+  background: var(--a13n-hover);
+}
+.entry > span {
+  flex: 1;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.entry > svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.entry:focus-visible {
+  outline: 2px solid var(--a13n-focus);
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .entry,
+  .folder button,
+  .folderHeading button {
+    min-height: 44px;
+  }
+}
